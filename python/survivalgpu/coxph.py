@@ -386,6 +386,8 @@ class CoxPHSurvivalAnalysis:
                 init=init,
                 indices=bootstrap_indices,
                 keep_indices=keep_bootstrap_indices,
+                penalty_matrix=penalty_matrix,
+                scales=scales,
             )
 
         # If the covariates have been normalized for the sake of stability,
@@ -427,6 +429,8 @@ class CoxPHSurvivalAnalysis:
         init: Float64Array["covariates"] | None = None,
         indices=None,
         keep_indices: Bool = False,
+        penalty_matrix=None,
+        scales=None,
     ):
         """Fits the CoxPH model on a collection of bootstrap resamples.
 
@@ -452,6 +456,10 @@ class CoxPHSurvivalAnalysis:
                 (freshly-drawn, or replayed from `indices`) as
                 `bootstrap_indices_`, so a caller can replay the exact same
                 resamples in a later `bootstrap()` call. Defaults to False.
+            penalty_matrix ((D,D) tensor, optional): the penalty built by
+                `_prepare()`. Defaults to None, i.e. rebuilt from `self.alpha`.
+            scales ((D,) tensor, optional): the covariate scales built by
+                `_prepare()`. Defaults to None (no scaling).
 
         Sets `self.bootstrap_coef_`, of shape (nbootstraps, n_batch, n_covariates);
         `self.bootstrap_loglik_`, of shape (nbootstraps, n_batch); and
@@ -459,7 +467,13 @@ class CoxPHSurvivalAnalysis:
         events in each replicate's own resampled data (not the original
         dataset's fixed event count), needed to compute a per-replicate
         information criterion.
+        Also sets `self.bootstrap_edf_`, of shape (nbootstraps, n_batch): the
+        effective degrees of freedom of each replicate. `bootstrap_loglik_` is
+        the unpenalized log-likelihood, like `loglik_`.
         """
+        if penalty_matrix is None:
+            penalty_matrix = self._penalty_matrix(n_covariates)
+
         if indices is None:
             indices = dataset.bootstrap_indices(
                 nbootstraps=self.nbootstraps, batchsize=self.batchsize
@@ -471,6 +485,7 @@ class CoxPHSurvivalAnalysis:
 
         bootstrap_coef = []
         bootstrap_loglik = []
+        bootstrap_edf = []
         bootstrap_n_events = []
         for chunk in indices:
             bootstrap = Resampling(indices=chunk, patient=dataset.patient)
@@ -500,8 +515,12 @@ class CoxPHSurvivalAnalysis:
             # of different sizes be concatenated below -- the last chunk is
             # smaller than the others whenever nbootstraps % batchsize != 0.
             bootstrap_coef.append(res.x.reshape(B, n_batch, n_covariates))
-            # Log-likelihood at the optimum, same sign convention as loglik_ above:
-            bootstrap_loglik.append((-res.fun).reshape(B, n_batch))
+            # Unpenalized log-likelihood at the optimum, same convention as loglik_:
+            penalty, edf = self._penalty_stats(
+                coef=res.x, imat=res.imat, penalty_matrix=penalty_matrix, scales=scales
+            )
+            bootstrap_loglik.append((-res.fun + penalty).reshape(B, n_batch))
+            bootstrap_edf.append(edf.reshape(B, n_batch))
             # Weighted number of events actually present in this replicate's
             # resampled data, matching how interval_weights already enters
             # the likelihood itself:
@@ -512,10 +531,11 @@ class CoxPHSurvivalAnalysis:
         self.bootstrap_coef_ = torch.cat(bootstrap_coef, dim=0)
         self.bootstrap_loglik_ = torch.cat(bootstrap_loglik, dim=0)
         self.bootstrap_n_events_ = torch.cat(bootstrap_n_events, dim=0)
+        self.bootstrap_edf_ = torch.cat(bootstrap_edf, dim=0)
         assert self.bootstrap_coef_.shape == (self.nbootstraps, n_batch, n_covariates)
         assert self.bootstrap_loglik_.shape == (self.nbootstraps, n_batch)
         assert self.bootstrap_n_events_.shape == (self.nbootstraps,)
-
+        assert self.bootstrap_edf_.shape == (self.nbootstraps, n_batch)
     @typecheck
     def _rescale(
         self,
@@ -573,6 +593,7 @@ class CoxPHSurvivalAnalysis:
             self.bootstrap_coef_ = numpy(self.bootstrap_coef_)
             self.bootstrap_loglik_ = numpy(self.bootstrap_loglik_)
             self.bootstrap_n_events_ = numpy(self.bootstrap_n_events_)
+            self.bootstrap_edf_ = numpy(self.bootstrap_edf_)
 
 
 # Functional Numpy API, called by our R wrapper:
