@@ -404,3 +404,21 @@ def difference_penalty(*, n_atoms, diff_order=2, keep=None):
         if keep is not None:
             Delta = Delta[:, keep]
         return Delta.T @ Delta
+
+def combine_penalties(n_coef, terms):
+    """Sum of quadratic penalties, each acting on a subset of the coefficients.
+
+    Args:
+        n_coef (int): total number of coefficients D.
+        terms (list of (indices, (k,k) array)): each penalty block and the
+            indices of the coefficients it acts on. Overlapping blocks are added.
+
+    Returns:
+        ((D,D) float64 array): the total penalty matrix, to pass as `alpha`
+            to CoxPHSurvivalAnalysis.
+    """
+    penalty = np.zeros((n_coef, n_coef))
+    for indices, block in terms:
+        idx = np.asarray(indices, dtype=np.int64)
+        penalty[np.ix_(idx, idx)] += block
+    return penalty

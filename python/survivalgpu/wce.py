@@ -1,4 +1,5 @@
 # Python >= 3.7:
+import itertools
 import warnings
 from contextlib import nullcontext
 
@@ -18,7 +19,12 @@ from .typecheck import (
     typecheck,
 )
 from .utils import default_device, float32, float64, use_cuda
-from .wce_features import bspline_atoms, difference_penalty, wce_features_batch
+from .wce_features import (
+    bspline_atoms,
+    combine_penalties,
+    difference_penalty,
+    wce_features_batch,
+)
 
 
 class WCESurvivalAnalysis:
@@ -108,9 +114,15 @@ class WCESurvivalAnalysis:
                 (nknots, λ) pair and the one that minimizes the information
                 criterion (with effective degrees of freedom) is selected.
                 Defaults to None, i.e. no penalty.
+            diff_order (int): order d of the difference penalty. d=2 (default)
+                shrinks the risk function towards a straight line, d=1 towards
+                a constant. Ignored if `lambda_pspline` is None.
             survival_model: Estimator that will be used to
                 perform a risk analysis from the WCE covariates.
                 For now, we only support the CoxPHSurvivalAnalysis model.
+                Its `alpha` is used as a ridge penalty on the non-WCE
+                covariates only (float, (C,) or (C,C) array); the WCE
+                coefficients are penalized through `lambda_pspline`.
             dtype: Either np.float32 or np.float64. Defaults to np.float64.
             device: Device (e.g. "cpu" or "cuda") on which to run the computations.
                 Defaults to the best available device.
@@ -139,9 +151,12 @@ class WCESurvivalAnalysis:
                 stacklevel=2,
             )
 
-
         if survival_model is None:
             survival_model = CoxPHSurvivalAnalysis()
+
+        # Penalty on the non-WCE covariates, as set by the user on their Cox model.
+        # The Cox model is recreated below, so we save it before it is lost.
+        self.covariate_alpha = getattr(survival_model, "alpha", 0.0)
 
         if isinstance(survival_model, CoxPHSurvivalAnalysis):
             survival_model = CoxPHSurvivalAnalysis(
@@ -168,6 +183,8 @@ class WCESurvivalAnalysis:
 
         self.nbootstraps = nbootstraps
         self.batchsize = batchsize
+
+
 
 
 
@@ -231,7 +248,7 @@ class WCESurvivalAnalysis:
     def cutoff(self, new_cutoff):
         self.set_non_negative_int(new_cutoff, "cutoff")
 
-        # lambda_pspline is None (no penalty), a single λ >= 0, or a tuple of candidates -----
+    # lambda_pspline is None (no penalty), a single λ >= 0, or a tuple of candidates -----
     @property
     def lambda_pspline(self):
         return self._lambda_pspline
@@ -272,6 +289,13 @@ class WCESurvivalAnalysis:
     def penalized(self):
         """True if at least one candidate λ is > 0."""
         return any(lam > 0 for lam in self.lambda_pspline_candidates)
+
+    @property
+    def candidates(self):
+        """All the (nknots, λ) pairs to fit, nknots-major."""
+        return list(
+            itertools.product(self.nknots_candidates, self.lambda_pspline_candidates)
+        )
 
     # diff_order is an integer >= 0 --------------------------------------------------------
     @property
@@ -392,6 +416,40 @@ class WCESurvivalAnalysis:
         )
         assert P.shape == (self._n_atoms_for(nknots),) * 2
         return lambda_pspline * P
+
+    def _covariate_penalty(self, n_covariates):
+        """(C,C) penalty on the non-WCE covariates, from `self.covariate_alpha`."""
+        alpha = np.asarray(self.covariate_alpha, dtype=np.float64)
+        if alpha.ndim == 0:
+            return float(alpha) * np.eye(n_covariates)
+        if alpha.ndim == 1 and alpha.shape == (n_covariates,):
+            return np.diag(alpha)
+        if alpha.ndim == 2 and alpha.shape == (n_covariates, n_covariates):
+            return alpha
+        msg = (
+            "The alpha of the survival model should be a float, a "
+            f"({n_covariates},) or a ({n_covariates}, {n_covariates}) array "
+            f"for the {n_covariates} non-WCE covariates. "
+            f"Received an array of shape {alpha.shape}."
+        )
+        raise ValueError(msg)
+
+    def _full_penalty(self, nknots, lambda_pspline):
+        """Penalty on all the Cox coefficients [covariates..., WCE atoms...].
+
+        Returns 0.0 (no penalty) when every entry is zero, so that the
+        unpenalized model goes through exactly the same code path as before.
+        """
+        n_cov = self.n_covariates
+        n_full = n_cov + self._n_atoms_for(nknots)
+        alpha = combine_penalties(
+            n_full,
+            [
+                (np.arange(n_cov), self._covariate_penalty(n_cov)),
+                (np.arange(n_cov, n_full), self._penalty_for(nknots, lambda_pspline)),
+            ],
+        )
+        return alpha if alpha.any() else 0.0
 
     @property
     def atoms(self):
@@ -594,12 +652,30 @@ class WCESurvivalAnalysis:
         ``bootstrap_risk_functions_grid_``, ``bootstrap_loglik_grid_``,
         ``bootstrap_info_criterion_grid_``, plus the (candidate-invariant)
         ``bootstrap_n_events_``.
+
+        P-splines: ``edf_`` (effective degrees of freedom, used in
+        ``info_criterion_``), ``penalty_``, ``edf_grid_``, ``penalty_grid_``.
+        ``loglik_`` is the unpenalized log-likelihood.
+
+        With several `lambda_pspline` values, one model is fitted per
+        (nknots, λ) pair (``candidates_``, ``nknots_grid_``,
+        ``lambda_pspline_grid_``). Every ``*_grid_`` attribute is indexed by
+        that flat list, and the winner is reported in ``best_nknots_`` and
+        ``best_lambda_pspline_``.
         """
 
         if not np.all(stop == start + 1):
             msg = "Currently, we only support unit length intervals."
 
             raise NotImplementedError(msg)
+
+        if len(self.lambda_pspline_candidates) > 1 and self.nbootstraps is not None:
+            msg = (
+                "Bootstrap with several lambda_pspline candidates is not "
+                f"supported yet. Received {self.lambda_pspline}."
+            )
+            raise NotImplementedError(msg)
+        lambda_pspline = self.lambda_pspline_candidates[0]
 
         if covariates is None:
             # No external covariates, just drug doses:
@@ -616,6 +692,8 @@ class WCESurvivalAnalysis:
         penalty_per_df = 2.0 if self.criterion == "aic" else np.log(self.n_events_)
 
         knots_grid = []
+        edf_grid = []
+        penalty_grid = []
         coef_grid = []
         WCE_coef_grid = []
         std_grid = []
@@ -644,24 +722,35 @@ class WCESurvivalAnalysis:
         # resamples the exact same patients regardless of nknots: drawn once
         # by the first candidate (below), then replayed by every other one.
         shared_bootstrap_indices = None
+        # WCE features, knots and atoms, computed once per nknots value:
+        features_cache = {}
 
-        # Fit one WCE model per candidate nknots value. -----------------------------------
-        for i, nknots in enumerate(self.nknots_candidates):
+        # Fit one WCE model per candidate (nknots, λ) pair. -------------------------------
+        for i, (nknots, lambda_pspline) in enumerate(self.candidates):
             n_atoms = self._n_atoms_for(nknots)
-            atoms = self._atoms_for(nknots)
 
-            # Step 1: compute the time-dependent features (= exposures)
-            exposures, knots = self._wce_features(
-                patient=patient, dose=dose, time=stop, nknots=nknots
-            )
+            # Step 1: compute the time-dependent features (= exposures).
+            # They only depend on nknots, not on λ: compute them once per nknots.
+            if nknots not in features_cache:
+                exposures, knots = self._wce_features(
+                    patient=patient, dose=dose, time=stop, nknots=nknots
+                )
+                features_cache[nknots] = (
+                    np.array(exposures, dtype=np.float64),
+                    knots,
+                    self._atoms_for(nknots),
+                )
+            exposures, knots, atoms = features_cache[nknots]
             assert exposures.shape == (len(stop), n_atoms)
-            exposures = np.array(exposures, dtype=np.float64)
 
             # Step 2: perform a CoxPH regression with the new covariates
             if covariates is None:
                 candidate_covariates = exposures
             else:
                 candidate_covariates = np.concatenate((covariates, exposures), axis=-1)
+
+            # Ridge on the covariates + P-spline penalty on the WCE atoms:
+            self.survival_model.alpha = self._full_penalty(nknots, lambda_pspline)
 
             self.survival_model.fit(
                 covariates=candidate_covariates,
@@ -704,8 +793,11 @@ class WCESurvivalAnalysis:
             SED = self.survival_model.std_[:, self.n_covariates :]
             assert SED.shape == (n_batch, n_atoms)
 
+            # Unpenalized log-likelihood and effective degrees of freedom
+            # (edf = n_covariates + n_atoms without penalty, i.e. the usual count):
             loglik = np.asarray(self.survival_model.loglik_)
-            info_criterion = -2 * loglik + (n_atoms + self.n_covariates) * penalty_per_df
+            edf = np.asarray(self.survival_model.edf_)
+            info_criterion = -2 * loglik + edf * penalty_per_df
 
             knots_grid.append(knots)
             coef_grid.append(coef)
@@ -715,6 +807,8 @@ class WCESurvivalAnalysis:
             risk_function_grid.append(risk_function)
             loglik_grid.append(loglik)
             info_criterion_grid.append(info_criterion)
+            edf_grid.append(edf)
+            penalty_grid.append(np.asarray(self.survival_model.penalty_))
 
             # Bootstrap results for this candidate: --------------------------------------
             # every candidate reuses the same resample plan, drawn once by
@@ -777,7 +871,8 @@ class WCESurvivalAnalysis:
                     bootstrap_penalty_per_df = np.log(self.bootstrap_n_events_)[:, None]
                 bootstrap_info_criterion = (
                     -2 * np.asarray(self.survival_model.bootstrap_loglik_)
-                    + (n_atoms + self.n_covariates) * bootstrap_penalty_per_df
+                    + np.asarray(self.survival_model.bootstrap_edf_)
+                    * bootstrap_penalty_per_df
                 )
                 bootstrap_info_criterion_grid.append(bootstrap_info_criterion)
 
@@ -793,6 +888,11 @@ class WCESurvivalAnalysis:
             iter_grid.append(self.survival_model.iter_)
 
         # Stack the fixed-width results into dense (n_candidates, ...) grids. ------------
+        self.candidates_ = self.candidates
+        self.nknots_grid_ = np.asarray([c[0] for c in self.candidates_])
+        self.lambda_pspline_grid_ = np.asarray(
+            [c[1] for c in self.candidates_], dtype=np.float64
+        )
         self.knots_grid_ = knots_grid
         self.coef_grid_ = np.stack(coef_grid)
         self.WCE_coef_grid_ = WCE_coef_grid
@@ -801,6 +901,8 @@ class WCESurvivalAnalysis:
         self.risk_function_grid_ = torch.stack(risk_function_grid)
         self.loglik_grid_ = np.stack(loglik_grid)
         self.info_criterion_grid_ = np.stack(info_criterion_grid)
+        self.edf_grid_ = np.stack(edf_grid)
+        self.penalty_grid_ = np.stack(penalty_grid)
 
         if self.nbootstraps is not None:
             # (n_candidates, nbootstraps, n_batch, n_covariates):
@@ -839,7 +941,8 @@ class WCESurvivalAnalysis:
 
         # Select the candidate that minimizes the information criterion, per batch column.
         self.best_index_ = self.info_criterion_grid_.argmin(axis=0)
-        self.best_nknots_ = np.asarray(self.nknots_candidates)[self.best_index_]
+        self.best_nknots_ = self.nknots_grid_[self.best_index_]
+        self.best_lambda_pspline_ = self.lambda_pspline_grid_[self.best_index_]
 
         # "Usual" CoxPH diagnostics for the selected winner. Like means_/
         # score_/hessian_/imat_ themselves (see the "TODO batch this" note on
@@ -860,6 +963,8 @@ class WCESurvivalAnalysis:
         self.risk_function_ = self.risk_function_grid_[self.best_index_, batch_idx]
         self.loglik_ = self.loglik_grid_[self.best_index_, batch_idx]
         self.info_criterion_ = self.info_criterion_grid_[self.best_index_, batch_idx]
+        self.edf_ = self.edf_grid_[self.best_index_, batch_idx]
+        self.penalty_ = self.penalty_grid_[self.best_index_, batch_idx]
 
         # Ragged across candidates (their width depends on nknots): stay dense
         # whenever every batch column agrees on the same winning candidate
