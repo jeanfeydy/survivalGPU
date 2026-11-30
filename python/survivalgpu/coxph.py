@@ -46,11 +46,12 @@ class CoxPHSurvivalAnalysis:
     The API of this object is loosely based on scikit-survival.
 
     Args:
-        alpha (float or (D,) float64 array): Ridge (L2) regularization strength.
-            If a single float, the same penalty is applied to every covariate.
-            If an array, it gives a per-covariate penalty (one entry per column
-            of `covariates`). Set an entry to 0 to leave that covariate
-            unpenalized. Defaults to 0.0 (no penalty).
+        alpha (float, (D,) or (D,D) float64 array): Quadratic penalty
+            1/2 * coefᵀ P coef on the coefficients.
+            - float: the same ridge penalty for every covariate.
+            - (D,) array: one ridge penalty per covariate (0 = unpenalized).
+            - (D,D) array: full symmetric positive semi-definite matrix P,
+              e.g. a P-spline difference penalty. Defaults to 0.0.
         ties (str): Ties handling method. One of "efron", "breslow".
         bootstrap (int): Number of bootstrap samples to use.
         batchsize (int): Number of bootstrap samples to process in parallel.
@@ -67,7 +68,7 @@ class CoxPHSurvivalAnalysis:
     @typecheck
     def __init__(
         self,
-        alpha: Real | Float64Array["covariates"] = 0.0,
+        alpha: Real | Float64Array["covariates"] | Float64Array["covariates covariates"]= 0.0,
         ties: Literal["efron", "breslow"] = "efron",
         maxiter: Int = 20,
         eps: Real = 1e-5,
@@ -162,27 +163,37 @@ class CoxPHSurvivalAnalysis:
         else:
             l2_reg = self.alpha
 
+        if (
+            isinstance(self.alpha, np.ndarray)
+            and self.alpha.ndim == 2
+            and self.alpha.shape != (n_covariates, n_covariates)
+        ):
+            msg = (
+                f"alpha should be a ({n_covariates}, {n_covariates}) matrix. "
+                f"Received an array of shape {self.alpha.shape}."
+            )
+            raise ValueError(msg)
+
         # Choose the fastest implementation of the CoxPH objective, ----------------------
         # i.e. the partial neg-log-likelihood of the CoxPH model.
-
-        if self.mode is None:
-            # Case 1: all the intervals are )t-1, t] (i.e. no-interval mode),
-            # we can group times using equality conditions on the stop times.
-            # This is typically the case when using time-dependent covariates as in the WCE model.
-            if torch.all(dataset.stop == dataset.start + 1):
-                mode = "unit length"
-
-            # Case 2: all the intervals are )0, t]:
-            # this opens the door to a more efficient implementation using a cumulative hazard.
-            elif torch.all(dataset.start == 0):
-                mode = "start zero"
-
-            # Case 3: general case )start, stop], we use two cumulative hazards:
-            else:
-                mode = "any"
-
-        else:
+        if self.mode is not None:
             mode = self.mode
+
+        # Case 1: all the intervals are )t-1, t] (i.e. no-interval mode),
+        # we can group times using equality conditions on the stop times.
+        # This is typically the case when using time-dependent covariates as in the WCE model.
+        elif torch.all(dataset.stop == dataset.start + 1):
+            mode = "unit length"
+
+        # Case 2: all the intervals are )0, t]:
+        # this opens the door to a more efficient implementation using a cumulative hazard.
+        elif torch.all(dataset.start == 0):
+            mode = "start zero"
+
+        # Case 3: general case )start, stop], we use two cumulative hazards:
+        else:
+            mode = "any"
+
 
         # Define the loss function:
         def loss(*, bootstrap):

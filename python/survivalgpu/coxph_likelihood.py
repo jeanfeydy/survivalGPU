@@ -1414,7 +1414,7 @@ def coxph_objective(
     dataset,  #: TorchSurvivalDataset, omitted to avoid circular import
     ties: Literal["efron", "breslow"],
     bootstrap: Resampling,
-    l2_reg: int | float | FloatTensor["covariates"],
+    l2_reg: int | float | FloatTensor["covariates"] | FloatTensor["covariates covariates"],
     mode: Literal["unit length", "start zero", "any"] = "any",
 ) -> FloatTensor["bootstraps batches"]:
     """Implements the CoxPH objective.
@@ -1452,7 +1452,13 @@ def coxph_objective(
     # The 1/2 factor matches R's survival::ridge() convention, under which
     # `l2_reg` (theta) is the precision of an implicit N(0, 1/theta) prior:
     # gradient = l2_reg * coef, Hessian diagonal = l2_reg.
-    reg = 0.5 * (l2_reg * scaled_coef**2).sum(dim=-1)
+    if torch.is_tensor(l2_reg) and l2_reg.ndim == 2:
+        # Full penalty matrix P: reg = 1/2 * coefᵀ P coef
+        assert l2_reg.shape == (D, D)
+        P = l2_reg.to(scaled_coef.dtype)
+        reg = 0.5 * torch.einsum("bnd,de,bne->bn", scaled_coef, P, scaled_coef)
+    else:
+        reg = 0.5 * (l2_reg * scaled_coef**2).sum(dim=-1)
     assert reg.shape == (B, n_batches)
 
     return obj + reg
