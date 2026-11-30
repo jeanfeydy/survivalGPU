@@ -1,5 +1,5 @@
-# Use NumPy for basic array manipulation:
 # Python >= 3.7:
+import warnings
 from contextlib import nullcontext
 
 import numpy as np
@@ -13,11 +13,12 @@ from .typecheck import (
     Int,
     Int64Array,
     Literal,
+    Real,
     TorchDevice,
     typecheck,
 )
 from .utils import default_device, float32, float64, use_cuda
-from .wce_features import bspline_atoms, wce_features_batch
+from .wce_features import bspline_atoms, difference_penalty, wce_features_batch
 
 
 class WCESurvivalAnalysis:
@@ -31,6 +32,8 @@ class WCESurvivalAnalysis:
         constrained: Literal["right", "left"] | None = None,
         knot_placement: Literal["quantile", "uniform"] = "quantile",
         criterion: Literal["aic", "bic"] = "bic",
+        lambda_pspline: Real | list[Real] | tuple[Real, ...] | None = None,
+        diff_order: Int = 2,
         survival_model=None,
         dtype = np.float64,
         device = None,
@@ -93,6 +96,18 @@ class WCESurvivalAnalysis:
                     adjacent coefficients assumes equally-spaced knots, and the
                     uneven "quantile" spacing distorts that penalty near the
                     boundaries.
+            lambda_pspline (float or list of float, optional): P-spline
+                smoothing parameter λ (Eilers & Marx, 1996). If set, the WCE
+                coefficients alpha are estimated by maximizing the penalized
+                partial likelihood
+                    loglik(alpha) - λ/2 * |Δ_d alpha|²,
+                where Δ_d is the `diff_order`-th order difference operator.
+                The usual recipe is to use many knots (e.g. nknots=10 to 20,
+                with knot_placement="uniform") and let λ control the smoothness.
+                If several values are given, one model is fitted per
+                (nknots, λ) pair and the one that minimizes the information
+                criterion (with effective degrees of freedom) is selected.
+                Defaults to None, i.e. no penalty.
             survival_model: Estimator that will be used to
                 perform a risk analysis from the WCE covariates.
                 For now, we only support the CoxPHSurvivalAnalysis model.
@@ -112,6 +127,17 @@ class WCESurvivalAnalysis:
         self.constrained = constrained
         self.knot_placement = knot_placement
         self.criterion = criterion
+        self.lambda_pspline = lambda_pspline
+        self.diff_order = diff_order
+
+        if self.penalized and self.knot_placement != "uniform":
+            warnings.warn(
+                "P-splines (lambda_pspline is not None) assume equally spaced "
+                f"knots, but knot_placement={self.knot_placement!r}: the boundary "
+                "basis functions are narrower than the interior ones, which "
+                "distorts the difference penalty. Consider knot_placement='uniform'.",
+                stacklevel=2,
+            )
 
 
         if survival_model is None:
@@ -142,8 +168,6 @@ class WCESurvivalAnalysis:
 
         self.nbootstraps = nbootstraps
         self.batchsize = batchsize
-
-
 
 
 
@@ -206,6 +230,57 @@ class WCESurvivalAnalysis:
     @cutoff.setter
     def cutoff(self, new_cutoff):
         self.set_non_negative_int(new_cutoff, "cutoff")
+
+        # lambda_pspline is None (no penalty), a single λ >= 0, or a tuple of candidates -----
+    @property
+    def lambda_pspline(self):
+        return self._lambda_pspline
+
+    @lambda_pspline.setter
+    def lambda_pspline(self, new_lambda):
+        if new_lambda is None:
+            self._lambda_pspline = None
+            return
+
+        if isinstance(new_lambda, list | tuple | np.ndarray):
+            values = list(new_lambda)
+        else:
+            values = [new_lambda]
+        if len(values) == 0:
+            msg = "lambda_pspline must contain at least one candidate value."
+            raise ValueError(msg)
+
+        values = sorted({float(v) for v in values})
+        if values[0] < 0 or not np.all(np.isfinite(values)):
+            msg = (
+                "lambda_pspline should only contain finite values >= 0. "
+                f"Received {new_lambda}."
+            )
+            raise ValueError(msg)
+        self._lambda_pspline = tuple(values) if len(values) > 1 else values[0]
+
+    @property
+    def lambda_pspline_candidates(self):
+        """The candidate λ values, always as a tuple ((0.0,) if no penalty)."""
+        if self.lambda_pspline is None:
+            return (0.0,)
+        if isinstance(self.lambda_pspline, tuple):
+            return self.lambda_pspline
+        return (self.lambda_pspline,)
+
+    @property
+    def penalized(self):
+        """True if at least one candidate λ is > 0."""
+        return any(lam > 0 for lam in self.lambda_pspline_candidates)
+
+    # diff_order is an integer >= 0 --------------------------------------------------------
+    @property
+    def diff_order(self):
+        return self._diff_order
+
+    @diff_order.setter
+    def diff_order(self, new_d):
+        self.set_non_negative_int(new_d, "diff_order")
 
     # "Constrained" only accepts three values: None, "Left" and "Right" ------------------
     @property
@@ -302,6 +377,21 @@ class WCESurvivalAnalysis:
         atoms = self._constrain(atoms, nknots=nknots)
         assert atoms.shape == (self.cutoff, self._n_atoms_for(nknots))
         return atoms
+
+    def _kept_atoms(self, nknots):
+        """Indices of the atoms that survive `_constrain`, among the nknots + order + 1."""
+        idx = np.arange(nknots + self.order + 1)
+        return self._constrain(idx.reshape(1, -1), nknots=nknots)[0]
+
+    def _penalty_for(self, nknots, lambda_pspline):
+        """(n_atoms, n_atoms) P-spline penalty λ * Δ_dᵀ Δ_d, restricted to the kept atoms."""
+        P = difference_penalty(
+            n_atoms=nknots + self.order + 1,
+            diff_order=self.diff_order,
+            keep=self._kept_atoms(nknots),
+        )
+        assert P.shape == (self._n_atoms_for(nknots),) * 2
+        return lambda_pspline * P
 
     @property
     def atoms(self):
