@@ -384,3 +384,23 @@ def bspline_atoms(*, cutoff, nknots=1, order=3, knots=None, knot_placement="quan
     )
 
     return features, knots
+
+def difference_penalty(*, n_atoms, diff_order=2, keep=None):
+        """P = Δ_dᵀ Δ_d (Eilers & Marx, 1996), optionally restricted to the kept atoms.
+
+        Built on the full coefficient vector and then restricted to `keep`, so that
+        coefficients fixed to zero by `constrained` still take part in the penalty.
+        """
+        if diff_order < 0:
+            msg = f"diff_order should be >= 0. Received {diff_order}."
+            raise ValueError(msg)
+        if diff_order >= n_atoms:
+            msg = (
+                f"diff_order ({diff_order}) should be smaller than the number "
+                f"of atoms ({n_atoms}). Increase nknots."
+            )
+            raise ValueError(msg)
+        Delta = np.diff(np.eye(n_atoms), n=diff_order, axis=0)  # (n_atoms - d, n_atoms)
+        if keep is not None:
+            Delta = Delta[:, keep]
+        return Delta.T @ Delta
