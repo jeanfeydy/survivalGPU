@@ -163,16 +163,8 @@ class CoxPHSurvivalAnalysis:
         else:
             l2_reg = self.alpha
 
-        if (
-            isinstance(self.alpha, np.ndarray)
-            and self.alpha.ndim == 2
-            and self.alpha.shape != (n_covariates, n_covariates)
-        ):
-            msg = (
-                f"alpha should be a ({n_covariates}, {n_covariates}) matrix. "
-                f"Received an array of shape {self.alpha.shape}."
-            )
-            raise ValueError(msg)
+        # Dense (D,D) version of the penalty, used for penalty_ and edf_:
+        penalty_matrix = self._penalty_matrix(n_covariates)
 
         # Choose the fastest implementation of the CoxPH objective, ----------------------
         # i.e. the partial neg-log-likelihood of the CoxPH model.
@@ -218,7 +210,50 @@ class CoxPHSurvivalAnalysis:
 
             return aux
 
-        return dataset, means, scales, n_batch, n_covariates, mode, loss
+        return dataset, means, scales, n_batch, n_covariates, mode, loss, penalty_matrix
+
+    def _penalty_matrix(self, n_covariates):
+        """Returns `self.alpha` as a dense (D,D) tensor P, in the natural coefficient space."""
+        alpha = self.alpha
+        if isinstance(alpha, np.ndarray) and alpha.ndim == 2:
+            if alpha.shape != (n_covariates, n_covariates):
+                msg = (
+                    f"alpha should be a ({n_covariates}, {n_covariates}) matrix. "
+                    f"Received an array of shape {alpha.shape}."
+                )
+                raise ValueError(msg)
+            P = torch.tensor(alpha, dtype=self.dtype, device=self.device)
+            return (P + P.T) / 2
+        diag = torch.as_tensor(alpha, dtype=self.dtype, device=self.device)
+        diag = diag.expand(n_covariates) if diag.ndim == 0 else diag
+        return torch.diag(diag)
+
+    @staticmethod
+    def _penalty_stats(*, coef, imat, penalty_matrix, scales):
+        """Penalty value and effective degrees of freedom.
+
+        Args:
+            coef ((B,D) tensor): coefficients, in the optimizer (scaled) space.
+            imat ((B,D,D) tensor): inverse of the penalized Hessian, in the
+                optimizer (scaled) space.
+            penalty_matrix ((D,D) tensor): P, in the natural space.
+            scales ((D,) tensor or None): see `_rescale`.
+
+        Returns:
+            penalty ((B,) tensor): 1/2 * βᵀ P β, with β = coef * scales.
+            edf ((B,) tensor): D - trace(H⁻¹ P_s), with P_s = S P S.
+        """
+        P = penalty_matrix.to(coef.dtype)
+        if scales is None:
+            beta, P_s = coef, P
+        else:
+            beta = coef * scales
+            P_s = scales.view(-1, 1) * P * scales.view(1, -1)
+
+        D = coef.shape[-1]
+        penalty = 0.5 * torch.einsum("bd,de,be->b", beta, P, beta)
+        edf = D - torch.einsum("bde,ed->b", imat.to(coef.dtype), P_s)
+        return penalty, edf
 
     @typecheck
     def fit(
@@ -270,7 +305,7 @@ class CoxPHSurvivalAnalysis:
         ``bootstrap_coef_``, ``bootstrap_loglik_`` and ``bootstrap_n_events_``
         (see `bootstrap()`).
         """
-        dataset, means, scales, n_batch, n_covariates, mode, loss = self._prepare(
+        dataset, means, scales, n_batch, n_covariates, mode, loss, penalty_matrix = self._prepare(
             covariates=covariates,
             stop=stop,
             start=start,
@@ -307,6 +342,17 @@ class CoxPHSurvivalAnalysis:
 
         # Extract the results: -----------------------------------------------------------
 
+
+        # Penalty value and effective degrees of freedom (= D without penalty):
+        penalty, edf = self._penalty_stats(
+            coef=res.x, imat=res.imat, penalty_matrix=penalty_matrix, scales=scales
+        )
+        penalty_init, _ = self._penalty_stats(
+            coef=init_tensor, imat=res.imat, penalty_matrix=penalty_matrix, scales=scales
+        )
+        self.penalty_ = penalty
+        self.edf_ = edf
+
         # Coef is the truly important result:
         self.coef_ = res.x
 
@@ -316,10 +362,11 @@ class CoxPHSurvivalAnalysis:
         self.score_ = -res.jac
         # Score test statistics (= dot(step, gradient)) at iteration 0:
         self.sctest_init_ = res.score_test_init
-        # Log-likelihood at iteration 0:
-        self.loglik_init_ = -res.fun_init
-        # Log-likelihood at the optimum:
-        self.loglik_ = -res.fun
+        # Unpenalized log-likelihood at iteration 0
+        # (res.fun_init = -loglik + penalty, so we add the penalty back):
+        self.loglik_init_ = -res.fun_init + penalty_init
+        # Unpenalized log-likelihood at the optimum:
+        self.loglik_ = -res.fun + penalty
         # Hessian of the log-likelihood at the optimum:
         self.hessian_ = res.hess
         # Inverse of the Hessian at the optimum:
@@ -365,6 +412,9 @@ class CoxPHSurvivalAnalysis:
 
         assert self.hessian_.shape == hessian_shape
         assert self.imat_.shape == hessian_shape
+
+        assert self.penalty_.shape == loglik_shape
+        assert self.edf_.shape == loglik_shape
 
     @typecheck
     def bootstrap(
@@ -513,6 +563,8 @@ class CoxPHSurvivalAnalysis:
         self.sctest_init_ = numpy(self.sctest_init_)
         self.loglik_init_ = numpy(self.loglik_init_)
         self.loglik_ = numpy(self.loglik_)
+        self.penalty_ = numpy(self.penalty_)
+        self.edf_ = numpy(self.edf_)
 
         self.hessian_ = numpy(self.hessian_)
         self.imat_ = numpy(self.imat_)
@@ -615,6 +667,8 @@ def coxph_numpy(
         "imat": model.imat_,
         "hessian": model.hessian_,
         "iter": model.iter_,
+        "penalty": model.penalty_,
+        "edf": model.edf_,
     }
 
     if hasattr(model, "bootstrap_coef_"):
@@ -672,7 +726,6 @@ def coxph_R(
 
     if strata is not None:
         strata = np.array(strata, dtype=np.int64)
-
     with myprof as prof:
 
         if start is not None:

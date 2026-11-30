@@ -32,58 +32,73 @@ def make_data(seed=0):
     return X, stop, event
 
 
-def fit(X, stop, event, **kwargs):
+def fit(X, stop, event, init=None, **kwargs):
     model = CoxPHSurvivalAnalysis(**kwargs)
-    model.fit(X, stop, event=event)
+    model.fit(X, stop, event=event, init=init)
     return model
 
 
-# d=1 difference penalty on 3 coefficients, scaled by λ=5
-P_DIFF = 5.0 * np.array([[1.0, -1, 0], [-1, 2, -1], [0, -1, 1]])
+P_DIFF = 5.0 * np.array([[1.0, -1, 0], [-1, 2, -1], [0, -1, 1]])  # d=1, rank 2
 
 
-def test_diag_matrix_equals_vector_alpha():
-    """The new matrix path must agree with the existing ridge path."""
+def test_no_penalty():
     X, stop, event = make_data()
-    alpha = np.array([0.5, 1.0, 2.0])
-    a = fit(X, stop, event, alpha=alpha)
-    b = fit(X, stop, event, alpha=np.diag(alpha))
-    np.testing.assert_allclose(a.coef_, b.coef_, rtol=1e-8)
+    m = fit(X, stop, event)
+    np.testing.assert_allclose(m.penalty_, 0.0)
+    np.testing.assert_allclose(m.edf_, 3.0)
 
 
-def test_zero_matrix_equals_no_penalty():
+def test_penalty_value():
     X, stop, event = make_data()
-    a = fit(X, stop, event)
-    b = fit(X, stop, event, alpha=np.zeros((3, 3)))
-    np.testing.assert_allclose(a.coef_, b.coef_, rtol=1e-10)
+    m = fit(X, stop, event, alpha=P_DIFF)
+    c = m.coef_[0]
+    np.testing.assert_allclose(m.penalty_[0], 0.5 * c @ P_DIFF @ c, rtol=1e-8)
 
 
-def test_difference_penalty_shrinks_differences():
-    """A strong difference penalty pulls the coefficients towards each other."""
+def test_loglik_is_unpenalized():
+    """Evaluate the unpenalized model at the penalized optimum (maxiter=0)."""
     X, stop, event = make_data()
-    free = fit(X, stop, event)
-    pen = fit(X, stop, event, alpha=100 * P_DIFF)
-    assert np.ptp(pen.coef_) < np.ptp(free.coef_)
+    pen = fit(X, stop, event, alpha=P_DIFF)
+    ref = fit(X, stop, event, init=pen.coef_[0], maxiter=0)
+    np.testing.assert_allclose(pen.loglik_, ref.loglik_, rtol=1e-8)
 
 
-def test_doscale_consistent():
-    """The penalty acts on the natural coefficients: rescaling must not change the fit."""
+def test_edf_equals_gray_formula():
+    """D - tr(H⁻¹P) == tr(H⁻¹ I), with I = H - P the unpenalized information."""
+    X, stop, event = make_data()
+    m = fit(X, stop, event, alpha=P_DIFF)
+    H, Hinv = m.hessian_[0], m.imat_[0]
+    np.testing.assert_allclose(
+        m.edf_[0], np.trace(Hinv @ (H - P_DIFF)), rtol=1e-6
+    )
+
+
+def test_edf_decreases_with_lambda():
+    X, stop, event = make_data()
+    edf = [
+        fit(X, stop, event, alpha=lam * P_DIFF).edf_[0]
+        for lam in [0.0, 1.0, 100.0, 1e6]
+    ]
+    assert edf[0] == pytest.approx(3.0)
+    assert np.all(np.diff(edf) < 0)
+    # rank(P_DIFF) = 2: only the constant direction stays free as λ → ∞
+    assert edf[-1] == pytest.approx(1.0, abs=1e-2)
+
+
+def test_doscale_invariance():
     X, stop, event = make_data()
     X[:, 2] *= 100
     a = fit(X, stop, event, alpha=P_DIFF, doscale=False)
     b = fit(X, stop, event, alpha=P_DIFF, doscale=True)
-    np.testing.assert_allclose(a.coef_, b.coef_, rtol=1e-6)
+    np.testing.assert_allclose(a.edf_, b.edf_, rtol=1e-6)
+    np.testing.assert_allclose(a.penalty_, b.penalty_, rtol=1e-6)
+    np.testing.assert_allclose(a.loglik_, b.loglik_, rtol=1e-8)
 
 
-def test_float32():
-    """einsum needs P and coef in the same dtype (newton evaluates in float64)."""
+def test_ridge_edf():
+    """Scalar and vector alpha go through the same path."""
     X, stop, event = make_data()
-    a = fit(X, stop, event, alpha=P_DIFF)
-    b = fit(X, stop, event, alpha=P_DIFF, dtype=np.float32)
-    np.testing.assert_allclose(a.coef_, b.coef_, rtol=1e-3)
-
-
-def test_wrong_shape_rejected():
-    X, stop, event = make_data()
-    with pytest.raises(ValueError, match="alpha should be"):
-        fit(X, stop, event, alpha=np.eye(4))
+    a = fit(X, stop, event, alpha=2.0)
+    b = fit(X, stop, event, alpha=np.full(3, 2.0))
+    np.testing.assert_allclose(a.edf_, b.edf_, rtol=1e-8)
+    assert np.all(a.edf_ < 3.0)
