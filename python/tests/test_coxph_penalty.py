@@ -162,3 +162,105 @@ def test_identity_resample_reproduces_the_main_fit():
         model.bootstrap_coef_[0], model.coef_, rtol=1e-10
     )
     np.testing.assert_allclose(model.bootstrap_edf_[0], model.edf_, rtol=1e-10)
+
+
+@pytest.mark.parametrize(
+    ("alpha", "names"),
+    [
+        (0.0, []),
+        (ALPHAS["scalar"], ["ridge"]),
+        (ALPHAS["vector"], ["ridge_1", "ridge_2"]),
+        (ALPHAS["matrix"], ["matrix"]),
+    ],
+    ids=["none", "scalar", "vector", "matrix"],
+)
+def test_block_names_and_shapes(alpha, names):
+    X, stop, event = make_data()
+    model = fit(X, stop, event, alpha=alpha)
+    assert model.penalty_names_ == names
+    assert model.penalty_by_block_.shape == (1, len(names))
+    assert model.edf_by_block_.shape == (1, len(names))
+
+
+def test_block_penalty_by_hand():
+    """penalty_by_block_[j] = ½ θ_j β[idx_j]ᵀ S_j β[idx_j], and they add up to penalty_."""
+    X, stop, event = make_data()
+    model = fit(X, stop, event, alpha=ALPHAS["vector"])
+    beta = model.coef_[0]
+
+    # Blocks ridge_1 (θ=20) and ridge_2 (θ=50), each on one coefficient:
+    np.testing.assert_allclose(
+        model.penalty_by_block_[0],
+        [0.5 * 20.0 * beta[1] ** 2, 0.5 * 50.0 * beta[2] ** 2],
+        rtol=1e-10,
+    )
+    np.testing.assert_allclose(
+        model.penalty_by_block_.sum(axis=1), model.penalty_, rtol=1e-10
+    )
+
+
+def test_block_edf_by_hand():
+    """edf of a block = Σ_{d in block} [I - H⁻¹ P]_dd, from the fitted imat_."""
+    X, stop, event = make_data()
+    model = fit(X, stop, event, alpha=ALPHAS["vector"])
+    P = penalty_matrix(model._penalties(D), D)
+    edf_per_coef = np.diag(np.eye(D) - model.imat_[0] @ P)
+
+    np.testing.assert_allclose(
+        model.edf_by_block_[0], edf_per_coef[[1, 2]], rtol=1e-8
+    )
+
+
+def test_block_edf_adds_up_with_free_coefficients():
+    """Disjoint blocks: edf_ = (number of free coefficients) + Σ block edfs.
+
+    A free coefficient has an edf of exactly 1, and each penalized one has
+    an edf in (0, 1): the stronger the penalty, the smaller.
+    """
+    X, stop, event = make_data()
+    model = fit(X, stop, event, alpha=ALPHAS["vector"])
+    edf_blocks = model.edf_by_block_[0]
+
+    np.testing.assert_allclose(model.edf_[0], 1 + edf_blocks.sum(), rtol=1e-10)
+    assert np.all((edf_blocks > 0) & (edf_blocks < 1))
+    assert edf_blocks[1] < edf_blocks[0]  # θ = 50 shrinks more than θ = 20
+
+
+def test_block_edf_vanishes_for_a_huge_penalty():
+    X, stop, event = make_data()
+    model = fit(X, stop, event, alpha=np.array([0.0, 0.0, 1e8]))
+    np.testing.assert_allclose(model.edf_by_block_[0], [0.0], atol=1e-4)
+    np.testing.assert_allclose(model.edf_[0], 2.0, atol=1e-4)
+
+
+def test_overlapping_blocks_count_shared_coefficients_twice():
+    """A matrix block is one block over all D coefficients: its edf is edf_."""
+    X, stop, event = make_data()
+    model = fit(X, stop, event, alpha=ALPHAS["matrix"])
+    np.testing.assert_allclose(model.edf_by_block_[0], model.edf_, rtol=1e-10)
+
+
+def test_block_stats_do_not_depend_on_doscale():
+    X, stop, event = make_data()
+    X[:, 2] *= 100  # one badly scaled covariate
+    alpha = np.array([5.0, 0.0, 0.002])
+    a = fit(X, stop, event, alpha=alpha, doscale=False)
+    b = fit(X, stop, event, alpha=alpha, doscale=True)
+    np.testing.assert_allclose(
+        a.penalty_by_block_, b.penalty_by_block_, rtol=1e-6
+    )
+    np.testing.assert_allclose(a.edf_by_block_, b.edf_by_block_, rtol=1e-6)
+
+
+def test_block_stats_per_batch():
+    """Two independent batches: one row of block statistics per batch."""
+    X, stop, event = make_data()
+    batch = np.arange(len(stop)) % 2
+    model = CoxPHSurvivalAnalysis(alpha=ALPHAS["vector"], device="cpu")
+    model.fit(X, stop, event=event, patient=np.arange(len(stop)), batch=batch)
+
+    assert model.penalty_by_block_.shape == (2, 2)
+    np.testing.assert_allclose(
+        model.penalty_by_block_.sum(axis=1), model.penalty_, rtol=1e-10
+    )
+    assert not np.allclose(model.edf_by_block_[0], model.edf_by_block_[1])

@@ -219,6 +219,20 @@ class CoxPHSurvivalAnalysis:
         return torch.tensor(P, dtype=self.dtype, device=self.device)
 
     @staticmethod
+    def _natural_and_scaled(*, coef, penalty_tensor, scales):
+        """β and P in the natural space, and P_s in the optimizer (scaled) space.
+
+        The optimizer works on scaled coefficients coef = β / scales, so that
+        ½ βᵀ P β = ½ coefᵀ P_s coef with P_s = diag(scales) P diag(scales).
+        """
+        P = penalty_tensor.to(coef.dtype)
+        if scales is None:
+            return coef, P, P
+        beta = coef * scales
+        P_s = scales.view(-1, 1) * P * scales.view(1, -1)
+        return beta, P, P_s
+
+    @staticmethod
     def _penalty_stats(*, coef, imat, penalty_tensor, scales):
         """Penalty value and effective degrees of freedom.
 
@@ -233,17 +247,53 @@ class CoxPHSurvivalAnalysis:
             penalty ((B,) tensor): 1/2 * βᵀ P β, with β = coef * scales.
             edf ((B,) tensor): D - trace(H⁻¹ P_s), with P_s = S P S.
         """
-        P = penalty_tensor.to(coef.dtype)
-        if scales is None:
-            beta, P_s = coef, P
-        else:
-            beta = coef * scales
-            P_s = scales.view(-1, 1) * P * scales.view(1, -1)
-
+        beta, P, P_s = CoxPHSurvivalAnalysis._natural_and_scaled(
+            coef=coef, penalty_tensor=penalty_tensor, scales=scales
+        )
         D = coef.shape[-1]
         penalty = 0.5 * torch.einsum("bd,de,be->b", beta, P, beta)
         edf = D - torch.einsum("bde,ed->b", imat.to(coef.dtype), P_s)
         return penalty, edf
+
+    @staticmethod
+    def _block_stats(*, coef, imat, penalties, penalty_tensor, scales):
+        """Penalty value and effective degrees of freedom of each penalty block.
+
+        The edf of coefficient d is F[d, d], with F = I - H⁻¹ P_s (the
+        "influence" of the data on that coefficient: 1 if unpenalized, -> 0
+        when infinitely penalized). The edf of a block is the sum of F[d, d]
+        over its coefficients, as for the smooth terms of mgcv. F[d, d] does
+        not depend on the scaling, so no rescaling is needed.
+
+        If two blocks share coefficients, these coefficients count in both
+        blocks: the block edfs then don't add up to the total edf.
+
+        Args:
+            coef, imat, penalty_tensor, scales: see `_penalty_stats`.
+            penalties (list of QuadraticPenalty): the J penalty blocks.
+
+        Returns:
+            block_penalty ((B,J) tensor): ½ θ_j β[idx_j]ᵀ S_j β[idx_j].
+            block_edf ((B,J) tensor): Σ_{d in idx_j} F[d, d].
+        """
+        beta, _, P_s = CoxPHSurvivalAnalysis._natural_and_scaled(
+            coef=coef, penalty_tensor=penalty_tensor, scales=scales
+        )
+        # Diagonal of F = I - H⁻¹ P_s, for each of the B fits: (B, D)
+        edf_per_coef = 1 - torch.einsum("bde,ed->bd", imat.to(coef.dtype), P_s)
+
+        B, J = coef.shape[0], len(penalties)
+        block_penalty = coef.new_zeros((B, J))
+        block_edf = coef.new_zeros((B, J))
+        for j, block in enumerate(penalties):
+            idx = torch.as_tensor(block.indices, device=coef.device)
+            S = torch.as_tensor(block.S, dtype=coef.dtype, device=coef.device)
+            b = beta[:, idx]  # (B, k)
+            block_penalty[:, j] = (
+                0.5 * block.theta * torch.einsum("bd,de,be->b", b, S, b)
+            )
+            block_edf[:, j] = edf_per_coef[:, idx].sum(dim=-1)
+        return block_penalty, block_edf
 
     @typecheck
     def fit(
@@ -291,11 +341,17 @@ class CoxPHSurvivalAnalysis:
 
         Results are stored as attributes: ``coef_``, ``std_``, ``means_``,
         ``score_``, ``loglik_``, ``loglik_init_``, ``sctest_init_``,
-        ``hessian_``, ``imat_``, ``iter_``, and (if nbootstraps is set)
-        ``bootstrap_coef_``, ``bootstrap_loglik_`` and ``bootstrap_n_events_``
-        (see `bootstrap()`).
+        ``hessian_``, ``imat_``, ``iter_``, ``penalty_``, ``edf_``, and (if
+        nbootstraps is set) ``bootstrap_coef_``, ``bootstrap_loglik_`` and
+        ``bootstrap_n_events_`` (see `bootstrap()`).
+
+        For each of the J penalty blocks (see `penalties.py`):
+        ``penalty_names_`` (list of J names), ``penalty_by_block_`` ((n_batch, J),
+        the value ½ θ_j βᵀ S_j β of each block) and ``edf_by_block_``
+        ((n_batch, J), the effective degrees of freedom of the coefficients
+        of each block).
         """
-        dataset, means, scales, n_batch, n_covariates, mode, loss, penalty_tensor = self._prepare(
+        dataset, means, scales, n_batch, n_covariates, _mode, loss, penalty_tensor = self._prepare(
             covariates=covariates,
             stop=stop,
             start=start,
@@ -342,6 +398,17 @@ class CoxPHSurvivalAnalysis:
         )
         self.penalty_ = penalty
         self.edf_ = edf
+
+        # The same, for each penalty block:
+        penalties = self._penalties(n_covariates)
+        self.penalty_names_ = [block.name for block in penalties]
+        self.penalty_by_block_, self.edf_by_block_ = self._block_stats(
+            coef=res.x,
+            imat=res.imat,
+            penalties=penalties,
+            penalty_tensor=penalty_tensor,
+            scales=scales,
+        )
 
         # Coef is the truly important result:
         self.coef_ = res.x
@@ -407,6 +474,10 @@ class CoxPHSurvivalAnalysis:
 
         assert self.penalty_.shape == loglik_shape
         assert self.edf_.shape == loglik_shape
+
+        blocks_shape = (n_batch, len(self.penalty_names_))
+        assert self.penalty_by_block_.shape == blocks_shape
+        assert self.edf_by_block_.shape == blocks_shape
 
     @typecheck
     def bootstrap(
@@ -575,6 +646,8 @@ class CoxPHSurvivalAnalysis:
         self.loglik_ = numpy(self.loglik_)
         self.penalty_ = numpy(self.penalty_)
         self.edf_ = numpy(self.edf_)
+        self.penalty_by_block_ = numpy(self.penalty_by_block_)
+        self.edf_by_block_ = numpy(self.edf_by_block_)
 
         self.hessian_ = numpy(self.hessian_)
         self.imat_ = numpy(self.imat_)
