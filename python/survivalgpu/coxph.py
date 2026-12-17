@@ -27,7 +27,12 @@ from .datasets import SurvivalDataset
 
 # Convex optimizer for the CoxPH objective:
 from .optimizers import newton
-from .penalties import QuadraticPenalty, penalties_from_alpha, penalty_matrix
+from .penalties import (
+    QuadraticPenalty,
+    penalties_from_alpha,
+    penalty_matrix,
+    same_blocks,
+)
 from .typecheck import (
     Bool,
     Float64Array,
@@ -191,8 +196,13 @@ class CoxPHSurvivalAnalysis:
 
 
         # Define the loss function:
-        def loss(*, bootstrap):
-            """Our loss function, including the L2 regularization term."""
+        def loss(*, bootstrap, penalty=None):
+            """Our loss function, including the L2 regularization term.
+
+            `penalty` replaces the model's own penalty: a (D,D) tensor, or a
+            (B,D,D) tensor with one penalty matrix per row of `bootstrap`.
+            """
+            l2_reg_used = l2_reg if penalty is None else penalty
 
             def aux(coef):
                 """Wrapper around the CoxPH objective."""
@@ -204,7 +214,7 @@ class CoxPHSurvivalAnalysis:
                     dataset=dataset,
                     ties=self.ties,
                     bootstrap=bootstrap,
-                    l2_reg=l2_reg,
+                    l2_reg=l2_reg_used,
                     scales=scales,
                     mode=mode,
                 )
@@ -246,7 +256,8 @@ class CoxPHSurvivalAnalysis:
             coef ((B,D) tensor): coefficients, in the optimizer (scaled) space.
             imat ((B,D,D) tensor): inverse of the penalized Hessian, in the
                 optimizer (scaled) space.
-            penalty_tensor ((D,D) tensor): P, in the natural space.
+            penalty_tensor ((D,D) or (B,D,D) tensor): P, in the natural space,
+                shared by the B fits or one per fit.
             scales ((D,) tensor or None): see `_rescale`.
 
         Returns:
@@ -257,12 +268,17 @@ class CoxPHSurvivalAnalysis:
             coef=coef, penalty_tensor=penalty_tensor, scales=scales
         )
         D = coef.shape[-1]
-        penalty = 0.5 * torch.einsum("bd,de,be->b", beta, P, beta)
-        edf = D - torch.einsum("bde,ed->b", imat.to(coef.dtype), P_s)
+        imat = imat.to(coef.dtype)
+        if P.ndim == 2:  # the same penalty for the B fits
+            penalty = 0.5 * torch.einsum("bd,de,be->b", beta, P, beta)
+            edf = D - torch.einsum("bde,ed->b", imat, P_s)
+        else:  # one penalty per fit
+            penalty = 0.5 * torch.einsum("bd,bde,be->b", beta, P, beta)
+            edf = D - torch.einsum("bde,bed->b", imat, P_s)
         return penalty, edf
 
     @staticmethod
-    def _block_stats(*, coef, imat, penalties, penalty_tensor, scales):
+    def _block_stats(*, coef, imat, penalties, penalty_tensor, scales, thetas=None):
         """Penalty value and effective degrees of freedom of each penalty block.
 
         The edf of coefficient d is F[d, d], with F = I - H⁻¹ P_s (the
@@ -277,6 +293,9 @@ class CoxPHSurvivalAnalysis:
         Args:
             coef, imat, penalty_tensor, scales: see `_penalty_stats`.
             penalties (list of QuadraticPenalty): the J penalty blocks.
+            thetas ((B,J) tensor, optional): the strength of each block in
+                each of the B fits, when they differ from one fit to another
+                (e.g. on a grid). Defaults to the θ of `penalties`.
 
         Returns:
             block_penalty ((B,J) tensor): ½ θ_j β[idx_j]ᵀ S_j β[idx_j].
@@ -286,9 +305,18 @@ class CoxPHSurvivalAnalysis:
             coef=coef, penalty_tensor=penalty_tensor, scales=scales
         )
         # Diagonal of F = I - H⁻¹ P_s, for each of the B fits: (B, D)
-        edf_per_coef = 1 - torch.einsum("bde,ed->bd", imat.to(coef.dtype), P_s)
+        imat = imat.to(coef.dtype)
+        if P_s.ndim == 2:  # the same penalty for the B fits
+            edf_per_coef = 1 - torch.einsum("bde,ed->bd", imat, P_s)
+        else:  # one penalty per fit
+            edf_per_coef = 1 - torch.einsum("bde,bed->bd", imat, P_s)
 
         B, J = coef.shape[0], len(penalties)
+        if thetas is None:
+            thetas = coef.new_tensor([[block.theta for block in penalties]])
+            thetas = thetas.reshape(1, J).expand(B, J)
+        assert thetas.shape == (B, J)
+
         block_penalty = coef.new_zeros((B, J))
         block_edf = coef.new_zeros((B, J))
         for j, block in enumerate(penalties):
@@ -296,7 +324,7 @@ class CoxPHSurvivalAnalysis:
             S = torch.as_tensor(block.S, dtype=coef.dtype, device=coef.device)
             b = beta[:, idx]  # (B, k)
             block_penalty[:, j] = (
-                0.5 * block.theta * torch.einsum("bd,de,be->b", b, S, b)
+                0.5 * thetas[:, j] * torch.einsum("bd,de,be->b", b, S, b)
             )
             block_edf[:, j] = edf_per_coef[:, idx].sum(dim=-1)
         return block_penalty, block_edf
@@ -484,6 +512,146 @@ class CoxPHSurvivalAnalysis:
         blocks_shape = (n_batch, len(self.penalty_names_))
         assert self.penalty_by_block_.shape == blocks_shape
         assert self.edf_by_block_.shape == blocks_shape
+
+    @typecheck
+    def fit_grid(
+        self,
+        covariates: Float64Array["intervals covariates"],
+        stop: Int64Array["intervals"],
+        *,
+        alphas: list,
+        start: Int64Array["intervals"] | None = None,
+        event: Int64Array["intervals"] | None = None,
+        patient: Int64Array["intervals"] | None = None,
+        strata: Int64Array["intervals"] | None = None,
+        batch: Int64Array["patient"] | None = None,
+        init: Float64Array["covariates"] | None = None,
+    ):
+        """Fits one model per penalty of a grid, all at once.
+
+        The L penalties are fitted in a single (batched) Newton optimization:
+        the original sample is repeated L times along the "bootstrap" axis of
+        the objective, with one penalty matrix per copy. The model's own
+        `alpha` is ignored.
+
+        Args:
+            covariates, stop, start, event, patient, strata, batch, init:
+                see `fit()`. `init` is the starting point of every fit.
+            alphas (list): the L penalties, each in any format accepted by
+                `alpha` (float, (D,) or (D,D) array, list of QuadraticPenalty).
+                They must all have the same blocks (same names, indices and
+                S): only their strengths θ may differ. To include θ = 0 in
+                the grid, give the blocks themselves, with theta=0.
+
+        Results are stored as attributes, with a leading axis of size L:
+        ``coef_grid_``, ``std_grid_`` (L, n_batch, D); ``loglik_grid_``
+        (unpenalized), ``penalty_grid_``, ``edf_grid_`` (L, n_batch);
+        ``penalty_by_block_grid_``, ``edf_by_block_grid_`` (L, n_batch, J);
+        ``hessian_grid_``, ``imat_grid_`` (L, n_batch, D, D);
+        ``theta_grid_`` (L, J), the strength of each block in each fit; and
+        ``penalty_names_``, the names of the J blocks.
+        """
+        dataset, _means, scales, n_batch, n_covariates, _mode, loss, _ = self._prepare(
+            covariates=covariates,
+            stop=stop,
+            start=start,
+            event=event,
+            patient=patient,
+            strata=strata,
+            batch=batch,
+        )
+
+        # The L penalties, as lists of blocks with the same structure: --------------------
+        if len(alphas) == 0:
+            msg = "alphas should contain at least one penalty."
+            raise ValueError(msg)
+        grid = [penalties_from_alpha(alpha, n_covariates) for alpha in alphas]
+        if not all(same_blocks(grid[0], blocks) for blocks in grid[1:]):
+            msg = (
+                "All the penalties of the grid should have the same blocks "
+                "(names, indices and S): only their strengths θ may differ."
+            )
+            raise ValueError(msg)
+        L, J = len(grid), len(grid[0])
+
+        # (L, D, D): one penalty matrix per value of the grid.
+        penalty_grid = torch.tensor(
+            np.stack([penalty_matrix(blocks, n_covariates) for blocks in grid]),
+            dtype=self.dtype,
+            device=self.device,
+        )
+        theta_grid = np.array([[b.theta for b in blocks] for blocks in grid])
+        theta_grid = theta_grid.reshape(L, J)
+
+        # L copies of the original sample, one per penalty: --------------------------------
+        jobs = Resampling(
+            indices=dataset.patient_unique.view(1, -1).repeat(L, 1),
+            patient=dataset.patient,
+        )
+
+        if init is None:
+            init_tensor = torch.zeros(
+                (L * n_batch, n_covariates), dtype=self.dtype, device=self.device
+            )
+        else:
+            init_tensor = torch.tensor(init, dtype=self.dtype, device=self.device)
+            assert init_tensor.shape == (n_covariates,)
+            init_tensor = init_tensor.repeat(L * n_batch, 1)
+
+        res = newton(
+            loss=loss(bootstrap=jobs, penalty=penalty_grid),
+            start=init_tensor,
+            maxiter=self.maxiter,
+            eps=self.eps,
+            verbosity=self.verbosity,
+        )
+
+        # Statistics: the Newton results have one row per (penalty l, batch n), ----------
+        # in the order l * n_batch + n, so each penalty is repeated n_batch times.
+        penalty_rows = penalty_grid.repeat_interleave(n_batch, dim=0)
+        theta_rows = torch.tensor(theta_grid, dtype=self.dtype, device=self.device)
+        theta_rows = theta_rows.repeat_interleave(n_batch, dim=0)
+
+        penalty, edf = self._penalty_stats(
+            coef=res.x, imat=res.imat, penalty_tensor=penalty_rows, scales=scales
+        )
+        penalty_by_block, edf_by_block = self._block_stats(
+            coef=res.x,
+            imat=res.imat,
+            penalties=grid[0],
+            penalty_tensor=penalty_rows,
+            scales=scales,
+            thetas=theta_rows,
+        )
+
+        # Back to the natural scale of the covariates (see `_rescale`):
+        coef, std, hessian, imat = res.x, res.std, res.hess, res.imat
+        if scales is not None:
+            scales_2 = scales.view(-1, 1) * scales.view(1, -1)
+            coef, std = coef * scales, std * scales
+            hessian, imat = hessian / scales_2, imat * scales_2
+
+        def per_penalty(x):
+            """(L * n_batch, ...) tensor -> (L, n_batch, ...) NumPy array."""
+            return numpy(x.reshape(L, n_batch, *x.shape[1:]))
+
+        self.penalty_names_ = [block.name for block in grid[0]]
+        self.theta_grid_ = theta_grid
+        self.coef_grid_ = per_penalty(coef)
+        self.std_grid_ = per_penalty(std)
+        self.loglik_grid_ = per_penalty(-res.fun + penalty)  # unpenalized
+        self.penalty_grid_ = per_penalty(penalty)
+        self.edf_grid_ = per_penalty(edf)
+        self.penalty_by_block_grid_ = per_penalty(penalty_by_block)
+        self.edf_by_block_grid_ = per_penalty(edf_by_block)
+        self.hessian_grid_ = per_penalty(hessian)
+        self.imat_grid_ = per_penalty(imat)
+
+        assert self.coef_grid_.shape == (L, n_batch, n_covariates)
+        assert self.loglik_grid_.shape == (L, n_batch)
+        assert self.edf_by_block_grid_.shape == (L, n_batch, J)
+        assert self.imat_grid_.shape == (L, n_batch, n_covariates, n_covariates)
+        return self
 
     @typecheck
     def bootstrap(

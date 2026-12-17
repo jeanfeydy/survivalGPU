@@ -4,6 +4,7 @@ from survivalgpu.penalties import (
     QuadraticPenalty,
     penalties_from_alpha,
     penalty_matrix,
+    same_blocks,
 )
 from survivalgpu.wce_features import difference_penalty
 
@@ -120,3 +121,21 @@ def test_alpha_list_of_blocks_is_returned_as_a_new_list():
         out is not blocks
     )  # appending to it must not change the caller's list
     assert penalties_from_alpha([], 3) == []
+
+
+# same_blocks ===========================================================================
+
+
+def test_same_blocks_ignores_theta_only():
+    def block(theta=1.0, name="a", indices=(0, 1), S=None):
+        S = np.eye(2) if S is None else S
+        return QuadraticPenalty(
+            indices=list(indices), S=S, theta=theta, name=name
+        )
+
+    assert same_blocks([block(theta=1.0)], [block(theta=50.0)])
+    assert same_blocks([], [])
+    assert not same_blocks([block()], [])
+    assert not same_blocks([block()], [block(name="b")])
+    assert not same_blocks([block()], [block(indices=(0, 2))])
+    assert not same_blocks([block()], [block(S=2 * np.eye(2))])

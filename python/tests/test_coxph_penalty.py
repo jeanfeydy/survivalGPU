@@ -288,3 +288,108 @@ def test_blocks_as_alpha_give_the_same_fit_as_the_array():
     assert a.penalty_names_ == ["b1", "b2"]
     np.testing.assert_array_equal(a.coef_, b.coef_)
     np.testing.assert_array_equal(a.edf_by_block_, b.edf_by_block_)
+
+
+# M3: several penalties in a single batched fit =========================================
+
+GRID_ATTRS = {
+    # grid attribute: matching attribute of a single fit
+    "coef_grid_": "coef_",
+    "std_grid_": "std_",
+    "loglik_grid_": "loglik_",
+    "penalty_grid_": "penalty_",
+    "edf_grid_": "edf_",
+    "penalty_by_block_grid_": "penalty_by_block_",
+    "edf_by_block_grid_": "edf_by_block_",
+    "hessian_grid_": "hessian_",
+    "imat_grid_": "imat_",
+}
+
+
+def ridge_blocks(theta_1, theta_2):
+    """Two ridge blocks, on covariates 1 and 2 (covariate 0 is free)."""
+    return [
+        QuadraticPenalty(indices=[1], S=[[1.0]], theta=theta_1, name="r1"),
+        QuadraticPenalty(indices=[2], S=[[1.0]], theta=theta_2, name="r2"),
+    ]
+
+
+GRIDS = {
+    "scalar": ([0.1, 1.0, 10.0, 100.0], {}),
+    "blocks": (
+        [ridge_blocks(t1, t2) for t1, t2 in [(1, 0), (5, 50), (100, 1)]],
+        {},
+    ),
+    "doscale": ([0.1, 10.0, 1000.0], {"doscale": True}),
+}
+
+
+@pytest.mark.parametrize(
+    ("alphas", "kwargs"), GRIDS.values(), ids=GRIDS.keys()
+)
+def test_grid_matches_sequential_fits(alphas, kwargs):
+    """Fitting L penalties at once == L separate fits."""
+    X, stop, event = make_data()
+    if kwargs.get("doscale"):
+        X[:, 2] *= 100
+    grid = CoxPHSurvivalAnalysis(device="cpu", **kwargs).fit_grid(
+        X, stop, event=event, alphas=alphas
+    )
+    for l, alpha in enumerate(alphas):
+        single = fit(X, stop, event, alpha=alpha, **kwargs)
+        for grid_attr, attr in GRID_ATTRS.items():
+            np.testing.assert_allclose(
+                getattr(grid, grid_attr)[l],
+                getattr(single, attr),
+                rtol=1e-10,
+                atol=1e-12,
+                err_msg=f"{grid_attr}[{l}]",
+            )
+
+
+def test_grid_with_batches():
+    X, stop, event = make_data()
+    batch = np.arange(len(stop)) % 2
+    patient = np.arange(len(stop))
+    alphas = [1.0, 30.0]
+    grid = CoxPHSurvivalAnalysis(device="cpu").fit_grid(
+        X, stop, event=event, patient=patient, batch=batch, alphas=alphas
+    )
+    assert grid.coef_grid_.shape == (2, 2, D)
+    for l, alpha in enumerate(alphas):
+        single = CoxPHSurvivalAnalysis(alpha=alpha, device="cpu")
+        single.fit(X, stop, event=event, patient=patient, batch=batch)
+        np.testing.assert_allclose(
+            grid.coef_grid_[l], single.coef_, rtol=1e-10
+        )
+        np.testing.assert_allclose(grid.edf_grid_[l], single.edf_, rtol=1e-10)
+
+
+def test_grid_thetas_names_and_edf_path():
+    X, stop, event = make_data()
+    alphas = [ridge_blocks(t, t) for t in (0.0, 1.0, 10.0, 1e3, 1e8)]
+    grid = CoxPHSurvivalAnalysis(device="cpu").fit_grid(
+        X, stop, event=event, alphas=alphas
+    )
+    assert grid.penalty_names_ == ["r1", "r2"]
+    np.testing.assert_array_equal(
+        grid.theta_grid_[:, 0], [0.0, 1.0, 10.0, 1e3, 1e8]
+    )
+
+    # θ = 0 is the unpenalized fit; the edf then decreases from D down to 1
+    # (only covariate 0 stays free):
+    np.testing.assert_allclose(grid.coef_grid_[0], fit(X, stop, event).coef_)
+    edf = grid.edf_grid_[:, 0]
+    np.testing.assert_allclose(edf[0], D)
+    assert np.all(np.diff(edf) < 0)
+    np.testing.assert_allclose(edf[-1], 1.0, atol=1e-4)
+
+
+def test_grid_needs_the_same_blocks():
+    X, stop, event = make_data()
+    model = CoxPHSurvivalAnalysis(device="cpu")
+    with pytest.raises(ValueError, match="same blocks"):
+        # 0.0 gives no block at all, 1.0 gives one "ridge" block:
+        model.fit_grid(X, stop, event=event, alphas=[0.0, 1.0])
+    with pytest.raises(ValueError, match="at least one"):
+        model.fit_grid(X, stop, event=event, alphas=[])

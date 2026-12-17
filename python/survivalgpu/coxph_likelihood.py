@@ -1414,7 +1414,11 @@ def coxph_objective(
     dataset,  #: TorchSurvivalDataset, omitted to avoid circular import
     ties: Literal["efron", "breslow"],
     bootstrap: Resampling,
-    l2_reg: int | float | FloatTensor["covariates"] | FloatTensor["covariates covariates"],
+    l2_reg: int
+    | float
+    | FloatTensor["covariates"]
+    | FloatTensor["covariates covariates"]
+    | FloatTensor["bootstraps covariates covariates"],
     mode: Literal["unit length", "start zero", "any"] = "any",
 ) -> FloatTensor["bootstraps batches"]:
     """Implements the CoxPH objective.
@@ -1452,7 +1456,13 @@ def coxph_objective(
     # The 1/2 factor matches R's survival::ridge() convention, under which
     # `l2_reg` (theta) is the precision of an implicit N(0, 1/theta) prior:
     # gradient = l2_reg * coef, Hessian diagonal = l2_reg.
-    if torch.is_tensor(l2_reg) and l2_reg.ndim == 2:
+    if torch.is_tensor(l2_reg) and l2_reg.ndim == 3:
+        # One penalty matrix per resample (e.g. one per value of θ on a grid):
+        # reg[b] = 1/2 * coef[b]ᵀ P[b] coef[b]
+        assert l2_reg.shape == (B, D, D)
+        P = l2_reg.to(scaled_coef.dtype)
+        reg = 0.5 * torch.einsum("bnd,bde,bne->bn", scaled_coef, P, scaled_coef)
+    elif torch.is_tensor(l2_reg) and l2_reg.ndim == 2:
         # Full penalty matrix P: reg = 1/2 * coefᵀ P coef
         assert l2_reg.shape == (D, D)
         P = l2_reg.to(scaled_coef.dtype)

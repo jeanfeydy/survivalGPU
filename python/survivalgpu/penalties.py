@@ -155,3 +155,13 @@ def penalties_from_alpha(alpha, n_coef):
 
     msg = f"alpha should be a float, a 1D or a 2D array. Received {alpha.ndim}D."
     raise ValueError(msg)
+
+
+def same_blocks(penalties_a, penalties_b):
+    """True if both lists have the same blocks (names, indices, S), whatever their θ."""
+    return len(penalties_a) == len(penalties_b) and all(
+        a.name == b.name
+        and np.array_equal(a.indices, b.indices)
+        and np.array_equal(a.S, b.S)
+        for a, b in zip(penalties_a, penalties_b, strict=True)
+    )
