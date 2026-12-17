@@ -27,7 +27,7 @@ from .datasets import SurvivalDataset
 
 # Convex optimizer for the CoxPH objective:
 from .optimizers import newton
-from .penalties import penalties_from_alpha, penalty_matrix
+from .penalties import QuadraticPenalty, penalties_from_alpha, penalty_matrix
 from .typecheck import (
     Bool,
     Float64Array,
@@ -47,12 +47,15 @@ class CoxPHSurvivalAnalysis:
     The API of this object is loosely based on scikit-survival.
 
     Args:
-        alpha (float, (D,) or (D,D) float64 array): Quadratic penalty
-            1/2 * coefᵀ P coef on the coefficients.
+        alpha (float, (D,) or (D,D) float64 array, or list of QuadraticPenalty):
+            Quadratic penalty 1/2 * coefᵀ P coef on the coefficients.
             - float: the same ridge penalty for every covariate.
             - (D,) array: one ridge penalty per covariate (0 = unpenalized).
             - (D,D) array: full symmetric positive semi-definite matrix P,
-              e.g. a P-spline difference penalty. Defaults to 0.0.
+              e.g. a P-spline difference penalty.
+            - list of QuadraticPenalty: the penalty blocks themselves,
+              P = Σ_j θ_j S_j (see `survivalgpu.penalties`).
+            Defaults to 0.0.
         ties (str): Ties handling method. One of "efron", "breslow".
         bootstrap (int): Number of bootstrap samples to use.
         batchsize (int): Number of bootstrap samples to process in parallel.
@@ -69,7 +72,10 @@ class CoxPHSurvivalAnalysis:
     @typecheck
     def __init__(
         self,
-        alpha: Real | Float64Array["covariates"] | Float64Array["covariates covariates"]= 0.0,
+        alpha: Real
+        | Float64Array["covariates"]
+        | Float64Array["covariates covariates"]
+        | list[QuadraticPenalty] = 0.0,
         ties: Literal["efron", "breslow"] = "efron",
         maxiter: Int = 20,
         eps: Real = 1e-5,

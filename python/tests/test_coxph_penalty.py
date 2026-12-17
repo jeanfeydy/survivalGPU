@@ -9,7 +9,11 @@ import numpy as np
 import pytest
 import torch
 from survivalgpu import CoxPHSurvivalAnalysis
-from survivalgpu.penalties import penalties_from_alpha, penalty_matrix
+from survivalgpu.penalties import (
+    QuadraticPenalty,
+    penalties_from_alpha,
+    penalty_matrix,
+)
 
 D = 3
 
@@ -164,6 +168,9 @@ def test_identity_resample_reproduces_the_main_fit():
     np.testing.assert_allclose(model.bootstrap_edf_[0], model.edf_, rtol=1e-10)
 
 
+# M1 step 3: penalty and edf of each block ==============================================
+
+
 @pytest.mark.parametrize(
     ("alpha", "names"),
     [
@@ -264,3 +271,20 @@ def test_block_stats_per_batch():
         model.penalty_by_block_.sum(axis=1), model.penalty_, rtol=1e-10
     )
     assert not np.allclose(model.edf_by_block_[0], model.edf_by_block_[1])
+
+
+# M2: CoxPHSurvivalAnalysis accepts the blocks themselves ===============================
+
+
+def test_blocks_as_alpha_give_the_same_fit_as_the_array():
+    X, stop, event = make_data()
+    blocks = [
+        QuadraticPenalty(indices=[1], S=[[1.0]], theta=20.0, name="b1"),
+        QuadraticPenalty(indices=[2], S=[[1.0]], theta=50.0, name="b2"),
+    ]
+    a = fit(X, stop, event, alpha=blocks)
+    b = fit(X, stop, event, alpha=ALPHAS["vector"])
+
+    assert a.penalty_names_ == ["b1", "b2"]
+    np.testing.assert_array_equal(a.coef_, b.coef_)
+    np.testing.assert_array_equal(a.edf_by_block_, b.edf_by_block_)

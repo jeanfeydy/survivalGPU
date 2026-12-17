@@ -9,6 +9,7 @@ import numpy as np
 import torch
 
 from .coxph import CoxPHSurvivalAnalysis
+from .penalties import QuadraticPenalty, penalties_from_alpha
 from .typecheck import (
     Float64Array,
     Int,
@@ -21,7 +22,6 @@ from .typecheck import (
 from .utils import default_device, float32, float64, use_cuda
 from .wce_features import (
     bspline_atoms,
-    combine_penalties,
     difference_penalty,
     wce_features_batch,
 )
@@ -407,49 +407,49 @@ class WCESurvivalAnalysis:
         idx = np.arange(nknots + self.order + 1)
         return self._constrain(idx.reshape(1, -1), nknots=nknots)[0]
 
-    def _penalty_for(self, nknots, lambda_pspline):
-        """(n_atoms, n_atoms) P-spline penalty λ * Δ_dᵀ Δ_d, restricted to the kept atoms."""
-        P = difference_penalty(
+    def _wce_penalty(self, nknots, lambda_pspline):
+        """P-spline block λ Δ_dᵀ Δ_d on the WCE atoms, or None if λ = 0.
+
+        The Cox coefficients are [covariates..., WCE atoms...]: the atoms sit
+        after the n_covariates non-WCE coefficients. The difference penalty is
+        built on all the atoms, then restricted to the ones kept by
+        `constrained`.
+        """
+        if lambda_pspline == 0:
+            return None
+        S = difference_penalty(
             n_atoms=nknots + self.order + 1,
             diff_order=self.diff_order,
             keep=self._kept_atoms(nknots),
         )
-        assert P.shape == (self._n_atoms_for(nknots),) * 2
-        return lambda_pspline * P
-
-    def _covariate_penalty(self, n_covariates):
-        """(C,C) penalty on the non-WCE covariates, from `self.covariate_alpha`."""
-        alpha = np.asarray(self.covariate_alpha, dtype=np.float64)
-        if alpha.ndim == 0:
-            return float(alpha) * np.eye(n_covariates)
-        if alpha.ndim == 1 and alpha.shape == (n_covariates,):
-            return np.diag(alpha)
-        if alpha.ndim == 2 and alpha.shape == (n_covariates, n_covariates):
-            return alpha
-        msg = (
-            "The alpha of the survival model should be a float, a "
-            f"({n_covariates},) or a ({n_covariates}, {n_covariates}) array "
-            f"for the {n_covariates} non-WCE covariates. "
-            f"Received an array of shape {alpha.shape}."
+        n_atoms = self._n_atoms_for(nknots)
+        assert S.shape == (n_atoms, n_atoms)
+        start = self.n_covariates
+        return QuadraticPenalty(
+            indices=np.arange(start, start + n_atoms),
+            S=S,
+            theta=lambda_pspline,
+            name="wce",
         )
-        raise ValueError(msg)
 
-    def _full_penalty(self, nknots, lambda_pspline):
-        """Penalty on all the Cox coefficients [covariates..., WCE atoms...].
+    def _covariate_penalties(self):
+        """Blocks on the non-WCE covariates, from the `alpha` of the Cox model.
 
-        Returns 0.0 (no penalty) when every entry is zero, so that the
-        unpenalized model goes through exactly the same code path as before.
+        The covariates are the first coefficients, so the blocks built by
+        `penalties_from_alpha` on n_covariates coefficients are already at the
+        right indices.
         """
-        n_cov = self.n_covariates
-        n_full = n_cov + self._n_atoms_for(nknots)
-        alpha = combine_penalties(
-            n_full,
-            [
-                (np.arange(n_cov), self._covariate_penalty(n_cov)),
-                (np.arange(n_cov, n_full), self._penalty_for(nknots, lambda_pspline)),
-            ],
-        )
-        return alpha if alpha.any() else 0.0
+        if self.n_covariates == 0:
+            return []
+        return penalties_from_alpha(self.covariate_alpha, self.n_covariates)
+
+    def _penalties_for(self, nknots, lambda_pspline):
+        """All the penalty blocks of the Cox model for one (nknots, λ) candidate."""
+        penalties = self._covariate_penalties()
+        wce = self._wce_penalty(nknots, lambda_pspline)
+        if wce is not None:
+            penalties.append(wce)
+        return penalties
 
     @property
     def atoms(self):
@@ -750,7 +750,7 @@ class WCESurvivalAnalysis:
                 candidate_covariates = np.concatenate((covariates, exposures), axis=-1)
 
             # Ridge on the covariates + P-spline penalty on the WCE atoms:
-            self.survival_model.alpha = self._full_penalty(nknots, lambda_pspline)
+            self.survival_model.alpha = self._penalties_for(nknots, lambda_pspline)
 
             self.survival_model.fit(
                 covariates=candidate_covariates,

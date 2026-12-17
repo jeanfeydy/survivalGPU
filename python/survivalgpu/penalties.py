@@ -105,9 +105,15 @@ def penalties_from_alpha(alpha, n_coef):
       so that each of them can be tuned separately later.
     - (D, D) array: a full matrix -> one block, θ = 1, S = the matrix
       (symmetrized: βᵀ P β only depends on the symmetric part of P).
+    - list of QuadraticPenalty: the blocks themselves, returned as a new list.
 
-    A zero alpha gives an empty list, i.e. no penalty.
+    A zero alpha (or an empty list) gives an empty list, i.e. no penalty.
     """
+    if isinstance(alpha, list | tuple) and all(
+        isinstance(block, QuadraticPenalty) for block in alpha
+    ):
+        return list(alpha)
+
     alpha = np.asarray(alpha, dtype=np.float64)
 
     if alpha.ndim == 0:

@@ -110,3 +110,13 @@ def test_alpha_matrix_is_symmetrized():
 def test_alpha_wrong_shape(alpha):
     with pytest.raises(ValueError, match="alpha should"):
         penalties_from_alpha(alpha, 3)
+
+
+def test_alpha_list_of_blocks_is_returned_as_a_new_list():
+    blocks = [QuadraticPenalty(indices=[0], S=[[1.0]], theta=2.0, name="a")]
+    out = penalties_from_alpha(blocks, 3)
+    assert out == blocks
+    assert (
+        out is not blocks
+    )  # appending to it must not change the caller's list
+    assert penalties_from_alpha([], 3) == []
