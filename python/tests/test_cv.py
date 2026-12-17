@@ -246,3 +246,28 @@ def test_chunks_give_the_same_results():
     np.testing.assert_allclose(
         grid_a.reml_grid_, grid_b.reml_grid_, rtol=1e-12
     )
+
+
+def test_patient_ids_may_start_at_1_and_have_gaps():
+    """Ids are kept as given: cv_folds_ is indexed by id, -1 for the missing ones."""
+    X, stop, event, _ = make_data(n=60)
+    patient = 2 * np.arange(60) + 1  # 1, 3, 5, ..., 119
+    model = fit_cv(X, stop, event, patient, alphas=[1.0], n_folds=3)
+
+    folds = model.cv_folds_
+    assert folds.shape == (120,)
+    np.testing.assert_array_equal(
+        folds[0::2], -1
+    )  # ids 0, 2, 4, ... do not exist
+    assert set(folds[patient]) == {0, 1, 2}
+    assert (
+        np.bincount(folds[patient]).max() - np.bincount(folds[patient]).min()
+        <= 1
+    )
+
+    kept = folds[patient] != 0
+    ref = CoxPHSurvivalAnalysis(alpha=1.0, device="cpu")
+    ref.fit(X[kept], stop[kept], event=event[kept])
+    np.testing.assert_allclose(
+        model.cv_coef_grid_[0, 0], ref.coef_, rtol=1e-10
+    )

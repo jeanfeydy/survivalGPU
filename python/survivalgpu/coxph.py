@@ -651,23 +651,35 @@ class CoxPHSurvivalAnalysis:
 
     @staticmethod
     def _cv_folds(dataset, n_folds, seed):
-        """(P,) fold of each patient: patient-level folds, stratified by batch and event.
+        """Fold of each patient id: patient-level folds, stratified by batch and event.
 
         Within each group of patients (same batch, with or without an event),
         the patients are shuffled and dealt in turn to the folds, so that every
         fold gets its share of the events of every batch. The dealing goes on
         from one group to the next, so that the folds have balanced sizes.
+
+        Patient ids are kept as given (they may start at 1, or have gaps),
+        while the per-patient arrays such as `dataset.batch` follow the sorted
+        list of the ids that occur, `dataset.patient_unique`.
+
+        Returns:
+            (max id + 1,) int64 array: the fold of each patient id, and -1 for
+            the ids that have no interval. It is indexed like the patient
+            counts of a `Resampling`.
         """
-        n_patients = int(dataset.patient.max()) + 1
+        patient_ids = numpy(dataset.patient_unique)  # (P,), sorted
+        n_patients = len(patient_ids)
         if not 2 <= n_folds <= n_patients:
             msg = (
                 f"n_folds should be between 2 and the number of patients "
                 f"({n_patients}). Received {n_folds}."
             )
             raise ValueError(msg)
-        has_event = np.zeros(n_patients, dtype=bool)
-        has_event[numpy(dataset.patient[dataset.event == 1])] = True
-        batch = numpy(dataset.batch)
+        n_ids = int(patient_ids.max()) + 1
+        has_event_by_id = np.zeros(n_ids, dtype=bool)
+        has_event_by_id[numpy(dataset.patient[dataset.event == 1])] = True
+        has_event = has_event_by_id[patient_ids]  # (P,), like dataset.batch
+        batch = numpy(dataset.batch)  # (P,)
 
         rng = np.random.default_rng(seed)
         folds = np.empty(n_patients, dtype=np.int64)
@@ -678,7 +690,10 @@ class CoxPHSurvivalAnalysis:
                 rng.shuffle(members)
                 folds[members] = (dealt + np.arange(len(members))) % n_folds
                 dealt += len(members)
-        return folds
+
+        folds_by_id = np.full(n_ids, -1, dtype=np.int64)
+        folds_by_id[patient_ids] = folds
+        return folds_by_id
 
     @typecheck
     def fit_cv(
@@ -723,8 +738,9 @@ class CoxPHSurvivalAnalysis:
                 patients. Defaults to 5.
             seed (int): seed of the random split into folds. Defaults to 0.
 
-        Results are stored as attributes: ``cv_folds_`` (P,), the fold of each
-        patient id; ``cv_coef_grid_`` (L, K, n_batch, D), the coefficients
+        Results are stored as attributes: ``cv_folds_`` (max id + 1,), the
+        fold of each patient id (-1 for the ids that have no interval), so that
+        ``cv_folds_[patient]`` is the fold of each interval; ``cv_coef_grid_`` (L, K, n_batch, D), the coefficients
         fitted without each fold; ``cv_by_fold_grid_`` (L, K, n_batch), the
         terms of CVPL; ``cv_grid_`` (L, n_batch) = -2 CVPL, the
         cross-validated deviance (lower is better); ``theta_grid_``,
@@ -746,7 +762,8 @@ class CoxPHSurvivalAnalysis:
         folds = torch.as_tensor(
             self._cv_folds(dataset, n_folds, seed), device=self.device
         )
-        # (K, P): 1 for the patients used to fit without fold k, 0 for fold k.
+        # (K, P): 1 for the patients used to fit without fold k, 0 for fold k
+        # (and 1, without effect, for the ids that have no interval).
         train = folds.view(1, -1) != torch.arange(K, device=self.device).view(-1, 1)
         train = train.long()
 

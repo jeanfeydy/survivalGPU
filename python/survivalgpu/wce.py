@@ -9,7 +9,7 @@ import numpy as np
 import torch
 
 from .coxph import CoxPHSurvivalAnalysis
-from .penalties import QuadraticPenalty, penalties_from_alpha
+from .penalties import QuadraticPenalty, penalties_from_alpha, with_thetas
 from .typecheck import (
     Float64Array,
     Int,
@@ -37,7 +37,7 @@ class WCESurvivalAnalysis:
         order: Int = 3,
         constrained: Literal["right", "left"] | None = None,
         knot_placement: Literal["quantile", "uniform"] = "quantile",
-        criterion: Literal["aic", "bic"] = "bic",
+        criterion: Literal["aic", "bic", "cv", "reml"] = "bic",
         lambda_pspline: Real | list[Real] | tuple[Real, ...] | None = None,
         diff_order: Int = 2,
         survival_model=None,
@@ -45,7 +45,8 @@ class WCESurvivalAnalysis:
         device = None,
         nbootstraps: Int | None = None,
         batchsize: Int | None = None,
-
+        cv_folds: Int = 5,
+        cv_seed: Int = 0,
     ):
         """Weighted Cumulative Exposure Model that combines B-spline time-varying features with a CoxPH analysis.
 
@@ -66,10 +67,27 @@ class WCESurvivalAnalysis:
                 `order == 0` corresponds to a piecewise constant risk function,
                 `order == 1` corresponds to a piecewise linear risk function,
                 `order == 3` corresponds to a piecewise cubic risk function.
-            criterion (str): Which information criterion to report in `self.info_criterion_`: "aic"
-                (penalty = 2 per degree of freedom) or "bic" (penalty =
-                log(n_events) per degree of freedom). Defaults to "bic".
-                The BIC is the one of Volinsky and Raftery (2000).
+            criterion (str): How to select among the candidates. Defaults to "bic".
+
+                - "aic" or "bic": the information criterion reported in
+                    `self.info_criterion_`, with a penalty of 2 (AIC) or
+                    log(n_events) (BIC, Volinsky and Raftery, 2000) per
+                    (effective) degree of freedom.
+                - "cv": the cross-validated deviance of each (nknots, λ)
+                    candidate (`cv_folds` folds of patients, see
+                    `CoxPHSurvivalAnalysis.fit_cv`), reported in `self.cv_grid_`.
+                    The ridge on the covariates stays fixed.
+                - "reml": λ is not taken from a grid, but selected on a
+                    continuous scale by REML (see
+                    `CoxPHSurvivalAnalysis.fit_reml`), together with the ridge on
+                    the covariates if the Cox model has one: `lambda_pspline`
+                    and the `alpha` of the Cox model are then starting values
+                    (lambda_pspline=None starts at 1). Needs a single `nknots`
+                    and a single `lambda_pspline`, since REML scores of
+                    different spline bases are not comparable.
+
+                With "cv" and "reml", `self.info_criterion_` reports the BIC.
+                Bootstrap is not supported yet with "cv" and "reml".
             constrained (str or None): Whether the B-splines should be constrained.
                 Defaults to None (i.e. no constraint).
 
@@ -130,6 +148,10 @@ class WCESurvivalAnalysis:
                 Defaults to None (i.e. no bootstrapping).
             batchsize (int, optional): Number of bootstrap resamples to process at once on the GPU.
                 Defaults to None, i.e. all the bootstraps are processed at once.
+                Also used for the cross-validation fits.
+            cv_folds (int): number of folds for criterion="cv". Defaults to 5.
+            cv_seed (int): seed of the random split into folds for
+                criterion="cv". Defaults to 0.
         """
         # Let the model remember the parameters of the analysis.
         # Note that all type and value checks are performed in the attribute setters:
@@ -141,6 +163,29 @@ class WCESurvivalAnalysis:
         self.criterion = criterion
         self.lambda_pspline = lambda_pspline
         self.diff_order = diff_order
+        self.cv_folds = cv_folds
+        self.cv_seed = cv_seed
+
+        if criterion == "reml":
+            if len(self.nknots_candidates) > 1:
+                msg = (
+                    'criterion="reml" needs a single nknots: the REML scores of '
+                    f"different spline bases are not comparable. Received {nknots}. "
+                    'Use criterion="cv" to compare several nknots.'
+                )
+                raise ValueError(msg)
+            if len(self.lambda_pspline_candidates) > 1:
+                msg = (
+                    'criterion="reml" selects λ on a continuous scale: '
+                    "lambda_pspline should be a single starting value, or None. "
+                    f"Received {lambda_pspline}."
+                )
+                raise ValueError(msg)
+            if self.lambda_pspline is None:
+                self.lambda_pspline = 1.0
+        if criterion in ("cv", "reml") and nbootstraps:
+            msg = f'Bootstrap is not supported yet with criterion="{criterion}".'
+            raise NotImplementedError(msg)
 
         if self.penalized and self.knot_placement != "uniform":
             warnings.warn(
@@ -407,15 +452,18 @@ class WCESurvivalAnalysis:
         idx = np.arange(nknots + self.order + 1)
         return self._constrain(idx.reshape(1, -1), nknots=nknots)[0]
 
-    def _wce_penalty(self, nknots, lambda_pspline):
+    def _wce_penalty(self, nknots, lambda_pspline, keep_zero=False):
         """P-spline block λ Δ_dᵀ Δ_d on the WCE atoms, or None if λ = 0.
+
+        With keep_zero=True, λ = 0 gives a block with θ = 0 instead of None:
+        a grid of λ then has the same blocks everywhere (see `fit_grid`).
 
         The Cox coefficients are [covariates..., WCE atoms...]: the atoms sit
         after the n_covariates non-WCE coefficients. The difference penalty is
         built on all the atoms, then restricted to the ones kept by
         `constrained`.
         """
-        if lambda_pspline == 0:
+        if lambda_pspline == 0 and not keep_zero:
             return None
         S = difference_penalty(
             n_atoms=nknots + self.order + 1,
@@ -443,10 +491,10 @@ class WCESurvivalAnalysis:
             return []
         return penalties_from_alpha(self.covariate_alpha, self.n_covariates)
 
-    def _penalties_for(self, nknots, lambda_pspline):
+    def _penalties_for(self, nknots, lambda_pspline, keep_zero=False):
         """All the penalty blocks of the Cox model for one (nknots, λ) candidate."""
         penalties = self._covariate_penalties()
-        wce = self._wce_penalty(nknots, lambda_pspline)
+        wce = self._wce_penalty(nknots, lambda_pspline, keep_zero=keep_zero)
         if wce is not None:
             penalties.append(wce)
         return penalties
@@ -725,32 +773,90 @@ class WCESurvivalAnalysis:
         # WCE features, knots and atoms, computed once per nknots value:
         features_cache = {}
 
-        # Fit one WCE model per candidate (nknots, λ) pair. -------------------------------
-        for i, (nknots, lambda_pspline) in enumerate(self.candidates):
-            n_atoms = self._n_atoms_for(nknots)
+        def candidate_inputs(nknots):
+            """(Cox covariates = [covariates, WCE features], knots, atoms) for nknots.
 
-            # Step 1: compute the time-dependent features (= exposures).
-            # They only depend on nknots, not on λ: compute them once per nknots.
+            The time-dependent features (= exposures) only depend on nknots,
+            not on λ: they are computed once per nknots.
+            """
             if nknots not in features_cache:
                 exposures, knots = self._wce_features(
                     patient=patient, dose=dose, time=stop, nknots=nknots
                 )
-                features_cache[nknots] = (
-                    np.array(exposures, dtype=np.float64),
-                    knots,
-                    self._atoms_for(nknots),
+                exposures = np.array(exposures, dtype=np.float64)
+                assert exposures.shape == (len(stop), self._n_atoms_for(nknots))
+                if covariates is not None:
+                    exposures = np.concatenate((covariates, exposures), axis=-1)
+                features_cache[nknots] = (exposures, knots, self._atoms_for(nknots))
+            return features_cache[nknots]
+
+        data = dict(
+            start=start,
+            stop=stop,
+            event=event,
+            patient=patient,
+            strata=strata,
+            batch=batch,
+            init=init,
+        )
+
+        # Selection by CV or REML, before the fits below: ---------------------------------
+        candidates = self.candidates
+        # REML: the selected blocks, used by the fit below instead of the grid.
+        selected_penalties = None
+        # CV: the cross-validated deviance of each candidate, (n_candidates, n_batch).
+        cv_grid = None
+
+        if self.criterion == "reml":
+            ((nknots, lambda_start),) = candidates
+            cox_covariates, _, _ = candidate_inputs(nknots)
+            blocks = self._penalties_for(nknots, lambda_start)
+            self.survival_model.alpha = blocks
+            reml = self.survival_model.fit_reml(covariates=cox_covariates, **data)
+            # One WCE model (batch) for now: the θ of the first batch.
+            selected_penalties = with_thetas(blocks, reml.theta_[0])
+            self.penalty_names_ = reml.penalty_names_
+            self.theta_ = reml.theta_
+            self.reml_ = reml.reml_
+            self.at_boundary_ = reml.at_boundary_
+            self.reml_converged_ = reml.converged_
+            lambda_selected = reml.theta_[0, reml.penalty_names_.index("wce")]
+            candidates = [(nknots, float(lambda_selected))]
+
+        elif self.criterion == "cv":
+            cv_scores = []
+            for nknots in self.nknots_candidates:
+                cox_covariates, _, _ = candidate_inputs(nknots)
+                # θ = 0 is kept as a block, so that the λ grid has the same blocks:
+                alphas = [
+                    self._penalties_for(nknots, lam, keep_zero=True)
+                    for lam in self.lambda_pspline_candidates
+                ]
+                cv = self.survival_model.fit_cv(
+                    cox_covariates,
+                    alphas=alphas,
+                    n_folds=self.cv_folds,
+                    seed=self.cv_seed,
+                    **data,
                 )
-            exposures, knots, atoms = features_cache[nknots]
-            assert exposures.shape == (len(stop), n_atoms)
+                cv_scores.extend(cv.cv_grid_)  # one row per λ, as in self.candidates
+            # The folds only depend on the patients: the same for every nknots.
+            self.cv_folds_ = self.survival_model.cv_folds_
+            cv_grid = np.stack(cv_scores)
 
-            # Step 2: perform a CoxPH regression with the new covariates
-            if covariates is None:
-                candidate_covariates = exposures
-            else:
-                candidate_covariates = np.concatenate((covariates, exposures), axis=-1)
+        # Fit one WCE model per candidate (nknots, λ) pair. -------------------------------
+        for i, (nknots, lambda_pspline) in enumerate(candidates):
+            n_atoms = self._n_atoms_for(nknots)
 
+            # Step 1: the time-dependent features (= exposures), with the covariates:
+            candidate_covariates, knots, atoms = candidate_inputs(nknots)
+
+            # Step 2: perform a CoxPH regression with the new covariates.
             # Ridge on the covariates + P-spline penalty on the WCE atoms:
-            self.survival_model.alpha = self._penalties_for(nknots, lambda_pspline)
+            if selected_penalties is not None:
+                self.survival_model.alpha = selected_penalties
+            else:
+                self.survival_model.alpha = self._penalties_for(nknots, lambda_pspline)
 
             self.survival_model.fit(
                 covariates=candidate_covariates,
@@ -888,7 +994,7 @@ class WCESurvivalAnalysis:
             iter_grid.append(self.survival_model.iter_)
 
         # Stack the fixed-width results into dense (n_candidates, ...) grids. ------------
-        self.candidates_ = self.candidates
+        self.candidates_ = candidates
         self.nknots_grid_ = np.asarray([c[0] for c in self.candidates_])
         self.lambda_pspline_grid_ = np.asarray(
             [c[1] for c in self.candidates_], dtype=np.float64
@@ -939,8 +1045,14 @@ class WCESurvivalAnalysis:
             if len(self.nknots_candidates) == 1:
                 self.bootstrap_WCE_coef_ = self.bootstrap_WCE_coef_grid_[0]
 
-        # Select the candidate that minimizes the information criterion, per batch column.
-        self.best_index_ = self.info_criterion_grid_.argmin(axis=0)
+        # Select the candidate that minimizes the criterion, per batch column:
+        # the CV deviance with criterion="cv", the information criterion otherwise
+        # (with "reml", there is a single candidate: the REML selection).
+        if cv_grid is not None:
+            self.cv_grid_ = cv_grid
+            self.best_index_ = cv_grid.argmin(axis=0)
+        else:
+            self.best_index_ = self.info_criterion_grid_.argmin(axis=0)
         self.best_nknots_ = self.nknots_grid_[self.best_index_]
         self.best_lambda_pspline_ = self.lambda_pspline_grid_[self.best_index_]
 
