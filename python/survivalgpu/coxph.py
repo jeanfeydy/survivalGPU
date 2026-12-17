@@ -27,6 +27,7 @@ from .datasets import SurvivalDataset
 
 # Convex optimizer for the CoxPH objective:
 from .optimizers import newton
+from .penalties import penalties_from_alpha, penalty_matrix
 from .typecheck import (
     Bool,
     Float64Array,
@@ -156,15 +157,11 @@ class CoxPHSurvivalAnalysis:
 
         n_batch, n_covariates = dataset.n_batch, dataset.n_covariates
 
-        # Ridge penalty: turn a per-covariate array into a tensor on the right
-        # device/dtype. A plain scalar is passed through as-is.
-        if isinstance(self.alpha, np.ndarray):
-            l2_reg = torch.tensor(self.alpha, dtype=self.dtype, device=self.device)
-        else:
-            l2_reg = self.alpha
-
-        # Dense (D,D) version of the penalty, used for penalty_ and edf_:
-        penalty_matrix = self._penalty_matrix(n_covariates)
+        # Penalty: a single dense (D,D) matrix P, in the natural coefficient
+        # space, built from the penalty blocks. The *same* tensor is used by
+        # the optimizer (l2_reg) and by the statistics (penalty_, edf_).
+        penalty_tensor = self._penalty_tensor(n_covariates)
+        l2_reg = penalty_tensor
 
         # Choose the fastest implementation of the CoxPH objective, ----------------------
         # i.e. the partial neg-log-likelihood of the CoxPH model.
@@ -210,40 +207,33 @@ class CoxPHSurvivalAnalysis:
 
             return aux
 
-        return dataset, means, scales, n_batch, n_covariates, mode, loss, penalty_matrix
+        return dataset, means, scales, n_batch, n_covariates, mode, loss, penalty_tensor
 
-    def _penalty_matrix(self, n_covariates):
-        """Returns `self.alpha` as a dense (D,D) tensor P, in the natural coefficient space."""
-        alpha = self.alpha
-        if isinstance(alpha, np.ndarray) and alpha.ndim == 2:
-            if alpha.shape != (n_covariates, n_covariates):
-                msg = (
-                    f"alpha should be a ({n_covariates}, {n_covariates}) matrix. "
-                    f"Received an array of shape {alpha.shape}."
-                )
-                raise ValueError(msg)
-            P = torch.tensor(alpha, dtype=self.dtype, device=self.device)
-            return (P + P.T) / 2
-        diag = torch.as_tensor(alpha, dtype=self.dtype, device=self.device)
-        diag = diag.expand(n_covariates) if diag.ndim == 0 else diag
-        return torch.diag(diag)
+    def _penalties(self, n_covariates):
+        """The penalty blocks (list of QuadraticPenalty), from `self.alpha`."""
+        return penalties_from_alpha(self.alpha, n_covariates)
+
+    def _penalty_tensor(self, n_covariates):
+        """Total penalty Σ θ_j S_j as a dense (D,D) tensor, in the natural space."""
+        P = penalty_matrix(self._penalties(n_covariates), n_covariates)
+        return torch.tensor(P, dtype=self.dtype, device=self.device)
 
     @staticmethod
-    def _penalty_stats(*, coef, imat, penalty_matrix, scales):
+    def _penalty_stats(*, coef, imat, penalty_tensor, scales):
         """Penalty value and effective degrees of freedom.
 
         Args:
             coef ((B,D) tensor): coefficients, in the optimizer (scaled) space.
             imat ((B,D,D) tensor): inverse of the penalized Hessian, in the
                 optimizer (scaled) space.
-            penalty_matrix ((D,D) tensor): P, in the natural space.
+            penalty_tensor ((D,D) tensor): P, in the natural space.
             scales ((D,) tensor or None): see `_rescale`.
 
         Returns:
             penalty ((B,) tensor): 1/2 * βᵀ P β, with β = coef * scales.
             edf ((B,) tensor): D - trace(H⁻¹ P_s), with P_s = S P S.
         """
-        P = penalty_matrix.to(coef.dtype)
+        P = penalty_tensor.to(coef.dtype)
         if scales is None:
             beta, P_s = coef, P
         else:
@@ -305,7 +295,7 @@ class CoxPHSurvivalAnalysis:
         ``bootstrap_coef_``, ``bootstrap_loglik_`` and ``bootstrap_n_events_``
         (see `bootstrap()`).
         """
-        dataset, means, scales, n_batch, n_covariates, mode, loss, penalty_matrix = self._prepare(
+        dataset, means, scales, n_batch, n_covariates, mode, loss, penalty_tensor = self._prepare(
             covariates=covariates,
             stop=stop,
             start=start,
@@ -345,10 +335,10 @@ class CoxPHSurvivalAnalysis:
 
         # Penalty value and effective degrees of freedom (= D without penalty):
         penalty, edf = self._penalty_stats(
-            coef=res.x, imat=res.imat, penalty_matrix=penalty_matrix, scales=scales
+            coef=res.x, imat=res.imat, penalty_tensor=penalty_tensor, scales=scales
         )
         penalty_init, _ = self._penalty_stats(
-            coef=init_tensor, imat=res.imat, penalty_matrix=penalty_matrix, scales=scales
+            coef=init_tensor, imat=res.imat, penalty_tensor=penalty_tensor, scales=scales
         )
         self.penalty_ = penalty
         self.edf_ = edf
@@ -386,7 +376,7 @@ class CoxPHSurvivalAnalysis:
                 init=init,
                 indices=bootstrap_indices,
                 keep_indices=keep_bootstrap_indices,
-                penalty_matrix=penalty_matrix,
+                penalty_tensor=penalty_tensor,
                 scales=scales,
             )
 
@@ -429,7 +419,7 @@ class CoxPHSurvivalAnalysis:
         init: Float64Array["covariates"] | None = None,
         indices=None,
         keep_indices: Bool = False,
-        penalty_matrix=None,
+        penalty_tensor=None,
         scales=None,
     ):
         """Fits the CoxPH model on a collection of bootstrap resamples.
@@ -456,7 +446,7 @@ class CoxPHSurvivalAnalysis:
                 (freshly-drawn, or replayed from `indices`) as
                 `bootstrap_indices_`, so a caller can replay the exact same
                 resamples in a later `bootstrap()` call. Defaults to False.
-            penalty_matrix ((D,D) tensor, optional): the penalty built by
+            penalty_tensor ((D,D) tensor, optional): the penalty built by
                 `_prepare()`. Defaults to None, i.e. rebuilt from `self.alpha`.
             scales ((D,) tensor, optional): the covariate scales built by
                 `_prepare()`. Defaults to None (no scaling).
@@ -471,8 +461,8 @@ class CoxPHSurvivalAnalysis:
         effective degrees of freedom of each replicate. `bootstrap_loglik_` is
         the unpenalized log-likelihood, like `loglik_`.
         """
-        if penalty_matrix is None:
-            penalty_matrix = self._penalty_matrix(n_covariates)
+        if penalty_tensor is None:
+            penalty_tensor = self._penalty_tensor(n_covariates)
 
         if indices is None:
             indices = dataset.bootstrap_indices(
@@ -517,7 +507,7 @@ class CoxPHSurvivalAnalysis:
             bootstrap_coef.append(res.x.reshape(B, n_batch, n_covariates))
             # Unpenalized log-likelihood at the optimum, same convention as loglik_:
             penalty, edf = self._penalty_stats(
-                coef=res.x, imat=res.imat, penalty_matrix=penalty_matrix, scales=scales
+                coef=res.x, imat=res.imat, penalty_tensor=penalty_tensor, scales=scales
             )
             bootstrap_loglik.append((-res.fun + penalty).reshape(B, n_batch))
             bootstrap_edf.append(edf.reshape(B, n_batch))

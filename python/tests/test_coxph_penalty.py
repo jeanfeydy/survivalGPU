@@ -1,0 +1,164 @@
+"""Tests of the penalized CoxPHSurvivalAnalysis, built step by step.
+
+M1 step 2: the model turns `alpha` into penalty blocks, and a single
+penalty tensor is used both by the optimizer and by the statistics
+(penalty_, edf_), and is passed on to the bootstrap.
+"""
+
+import numpy as np
+import pytest
+import torch
+from survivalgpu import CoxPHSurvivalAnalysis
+from survivalgpu.penalties import penalties_from_alpha, penalty_matrix
+
+D = 3
+
+
+def make_data(seed=0, n=300):
+    """(start=0, stop] data with a real signal on the 3 covariates."""
+    rng = np.random.default_rng(seed)
+    X = rng.normal(size=(n, D))
+    risk = np.exp(X @ np.array([0.8, -0.5, 0.3]))
+    stop = np.ceil(rng.exponential(10 / risk)).clip(1, 60).astype(np.int64)
+    event = (rng.random(n) < 0.8).astype(np.int64)
+    return X, stop, event
+
+
+def fit(X, stop, event, **kwargs):
+    init = kwargs.pop("init", None)
+    model = CoxPHSurvivalAnalysis(device="cpu", **kwargs)
+    model.fit(X, stop, event=event, init=init)
+    return model
+
+
+def unpenalized_score(X, stop, event, beta):
+    """Gradient of the *unpenalized* log-likelihood at beta (no Newton step)."""
+    return fit(X, stop, event, init=beta, maxiter=0).score_[0]
+
+
+ALPHAS = {
+    "scalar": 20.0,
+    "vector": np.array([0.0, 20.0, 50.0]),
+    "matrix": 50.0 * np.array([[1.0, -1, 0], [-1, 2, -1], [0, -1, 1]]),
+}
+
+
+# The penalty tensor ====================================================================
+
+
+@pytest.mark.parametrize("alpha", ALPHAS.values(), ids=ALPHAS.keys())
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+def test_penalty_tensor_is_the_sum_of_the_blocks(alpha, dtype):
+    model = CoxPHSurvivalAnalysis(alpha=alpha, dtype=dtype, device="cpu")
+    P = model._penalty_tensor(D)
+
+    assert P.dtype == (torch.float32 if dtype == np.float32 else torch.float64)
+    expected = penalty_matrix(penalties_from_alpha(alpha, D), D)
+    np.testing.assert_allclose(P.numpy(), expected, rtol=1e-6)
+
+
+def test_no_penalty():
+    X, stop, event = make_data()
+    model = fit(X, stop, event)
+    assert model._penalties(D) == []
+    np.testing.assert_array_equal(model.penalty_, 0.0)
+    np.testing.assert_allclose(model.edf_, D)
+
+
+# The optimizer and the statistics use the same penalty =================================
+
+
+@pytest.mark.parametrize("alpha", ALPHAS.values(), ids=ALPHAS.keys())
+def test_optimum_is_stationary_for_the_same_penalty(alpha):
+    """At the optimum, ∇loglik(β) = P β, with the P used for penalty_.
+
+    If the optimizer and the statistics read two different penalties, the
+    optimum would be stationary for one of them only.
+    """
+    X, stop, event = make_data()
+    model = fit(X, stop, event, alpha=alpha)
+    beta = model.coef_[0]
+    P = penalty_matrix(model._penalties(D), D)
+
+    np.testing.assert_allclose(
+        unpenalized_score(X, stop, event, beta), P @ beta, atol=1e-6
+    )
+    np.testing.assert_allclose(
+        model.penalty_[0], 0.5 * beta @ P @ beta, rtol=1e-8
+    )
+
+
+def test_free_covariate_stays_unpenalized():
+    """alpha = [0, 20, 50]: covariate 0 has no block, its score is 0 at the optimum."""
+    X, stop, event = make_data()
+    model = fit(X, stop, event, alpha=ALPHAS["vector"])
+    assert [b.name for b in model._penalties(D)] == ["ridge_1", "ridge_2"]
+
+    score = unpenalized_score(X, stop, event, model.coef_[0])
+    assert abs(score[0]) < 1e-6
+    assert abs(score[1]) > 1e-3  # the penalized ones are pulled away from 0
+
+
+# The legacy `alpha` formats ============================================================
+
+
+def test_scalar_vector_and_matrix_alpha_give_the_same_fit():
+    """One block, three blocks, or a full matrix: same P, hence same fit."""
+    X, stop, event = make_data()
+    fits = [
+        fit(X, stop, event, alpha=alpha)
+        for alpha in (2.0, np.full(D, 2.0), 2.0 * np.eye(D))
+    ]
+    for other in fits[1:]:
+        np.testing.assert_allclose(other.coef_, fits[0].coef_, rtol=1e-10)
+        np.testing.assert_allclose(other.edf_, fits[0].edf_, rtol=1e-10)
+
+
+def test_non_symmetric_matrix_alpha_is_symmetrized():
+    """βᵀAβ only depends on (A + Aᵀ)/2: same fit and same statistics."""
+    X, stop, event = make_data()
+    A = np.array([[4.0, 2.0, 0.0], [0.0, 4.0, 2.0], [0.0, 0.0, 4.0]])
+    a = fit(X, stop, event, alpha=A)
+    b = fit(X, stop, event, alpha=(A + A.T) / 2)
+
+    np.testing.assert_allclose(a.coef_, b.coef_, rtol=1e-10)
+    np.testing.assert_allclose(a.penalty_, b.penalty_, rtol=1e-10)
+    np.testing.assert_allclose(a.edf_, b.edf_, rtol=1e-10)
+
+
+@pytest.mark.parametrize("alpha", [np.ones(2), np.ones((2, 2))])
+def test_wrong_alpha_shape_fails_at_fit(alpha):
+    """A vector or square matrix of the wrong size: clear error at fit.
+
+    (A non-square matrix is already rejected by the type check of __init__.)
+    """
+    X, stop, event = make_data()
+    with pytest.raises(ValueError, match="alpha should have shape"):
+        fit(X, stop, event, alpha=alpha)
+
+
+# The bootstrap receives the same penalty ===============================================
+
+
+def test_identity_resample_reproduces_the_main_fit():
+    """A "resample" that takes every patient once is the original data.
+
+    Its fit must then match the main fit, which requires the bootstrap to
+    use the same penalty tensor (passed as `penalty_tensor` by `fit`).
+    """
+    X, stop, event = make_data()
+    n = len(stop)
+    model = CoxPHSurvivalAnalysis(
+        alpha=ALPHAS["vector"], nbootstraps=1, batchsize=1, device="cpu"
+    )
+    model.fit(
+        X,
+        stop,
+        event=event,
+        patient=np.arange(n),
+        bootstrap_indices=[torch.arange(n).view(1, n)],
+    )
+    np.testing.assert_allclose(
+        model.bootstrap_coef_[0], model.coef_, rtol=1e-10
+    )
+    np.testing.assert_allclose(model.bootstrap_edf_[0], model.edf_, rtol=1e-10)
