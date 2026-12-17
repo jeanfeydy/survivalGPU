@@ -145,24 +145,45 @@ class Resampling:
         assert self.patient_counts.dtype == torch.int64
         assert self.patient_counts.device == indices.device
 
-        # TODO: handle user-defined patient weights
-        self.patient_weights = self.patient_counts.float()
-        assert self.patient_weights.shape == (B, P)
-        assert self.patient_weights.dtype in (torch.float32, torch.float64)
         # Equivalent to:
-        # self.patient_weights
+        # self.patient_counts
         # = torch.stack([torch.bincount(b_ind, minlength=P) for b_ind in indices])
         #
-        # self.patient_weights is (B,P) with lines that sum up to P, e.g.
+        # self.patient_counts is (B,P) with lines that sum up to P, e.g.
         # [[1, 1, 1, 1, 1, 1, 1, 1, 1, 1],
         #  [2, 1, 1, 2, 0, 0, 1, 0, 2, 1]]
 
-        # Step 2: compute the interval weights -------------------------------------------
+        # Step 2: patient and interval weights --------------------------------------------
+        self._set_weights(patient=patient)
+        assert self.interval_counts.shape == (B, I)
+
+    @classmethod
+    def from_counts(cls, *, patient_counts, patient):
+        """Builds a Resampling from the number of copies of each patient in each row.
+
+        Unlike `indices`, the rows don't need to hold the same number of
+        patients: e.g. 0/1 counts for the folds of a cross-validation, where
+        0 leaves a patient out.
+
+        Args:
+            patient_counts ((B, P) int64 Tensor): number of copies of each
+                patient in each of the B rows.
+            patient ((I,) int64 Tensor): patient id of each interval.
+        """
+        resampling = cls.__new__(cls)
+        resampling.patient_counts = patient_counts
+        resampling._set_weights(patient=patient)
+        return resampling
+
+    def _set_weights(self, *, patient):
+        """Patient weights, and interval counts and weights, from `patient_counts`."""
+        # TODO: handle user-defined patient weights
+        self.patient_weights = self.patient_counts.float()
+        assert self.patient_weights.dtype in (torch.float32, torch.float64)
+
         self.interval_counts = self.patient_counts[:, patient]
         self.interval_weights = self.patient_weights[:, patient]
-
-        assert self.interval_counts.shape == (B, I)
-        assert self.interval_weights.shape == (B, I)
+        assert self.interval_weights.shape == self.interval_counts.shape
 
     @typecheck
     def __len__(self) -> int:

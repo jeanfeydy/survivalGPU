@@ -14,6 +14,7 @@ by our R survivalGPU package via reticulate.
 
 # Python >= 3.7:
 from contextlib import nullcontext
+from types import SimpleNamespace
 
 import numpy as np
 
@@ -515,6 +516,261 @@ class CoxPHSurvivalAnalysis:
         assert self.penalty_by_block_.shape == blocks_shape
         assert self.edf_by_block_.shape == blocks_shape
 
+    def _penalty_grid(self, alphas, n_coef):
+        """The L penalties of a grid, as lists of blocks with the same structure.
+
+        Returns:
+            grid (list of L lists of QuadraticPenalty): the blocks of each penalty.
+            theta_grid ((L, J) array): the strength of each block in each penalty.
+            penalty_grid ((L, D, D) tensor): the total matrix of each penalty.
+        """
+        if len(alphas) == 0:
+            msg = "alphas should contain at least one penalty."
+            raise ValueError(msg)
+        grid = [penalties_from_alpha(alpha, n_coef) for alpha in alphas]
+        if not all(same_blocks(grid[0], blocks) for blocks in grid[1:]):
+            msg = (
+                "All the penalties of the grid should have the same blocks "
+                "(names, indices and S): only their strengths θ may differ."
+            )
+            raise ValueError(msg)
+        L, J = len(grid), len(grid[0])
+        theta_grid = np.array([[b.theta for b in blocks] for blocks in grid])
+        penalty_grid = torch.tensor(
+            np.stack([penalty_matrix(blocks, n_coef) for blocks in grid]),
+            dtype=self.dtype,
+            device=self.device,
+        )
+        return grid, theta_grid.reshape(L, J), penalty_grid
+
+    def _init_rows(self, init, n_fits, n_covariates):
+        """(n_fits, D) starting point of the Newton iterations: zeros, or `init`."""
+        if init is None:
+            return torch.zeros(
+                (n_fits, n_covariates), dtype=self.dtype, device=self.device
+            )
+        init_tensor = torch.tensor(init, dtype=self.dtype, device=self.device)
+        assert init_tensor.shape == (n_covariates,)
+        return init_tensor.repeat(n_fits, 1)
+
+    def _chunks(self, n_rows):
+        """Slices of at most `self.batchsize` rows (all of them if None)."""
+        size = n_rows if self.batchsize is None else self.batchsize
+        return [slice(first, first + size) for first in range(0, n_rows, size)]
+
+    def _fit_rows(
+        self, *, dataset, loss, patient_counts, penalties, init, n_batch, n_covariates
+    ):
+        """Fits one penalized model per row, in a batched Newton optimization.
+
+        Row r weighs patient p `patient_counts[r, p]` times (1: as in the data,
+        0: left out) and uses the penalty matrix `penalties[r]`. The rows are
+        processed by chunks of `self.batchsize` rows, to bound the memory.
+
+        Args:
+            dataset, loss: as built by `_prepare()`.
+            patient_counts ((R, P) int64 tensor): the weight of each patient.
+            penalties ((R, D, D) tensor): the penalty matrix of each row.
+            init ((D,) array or None): starting point of every fit.
+            n_batch, n_covariates (int): as in `_prepare()`.
+
+        Returns:
+            SimpleNamespace with the Newton results x, fun, hess, imat, std of
+            the R * n_batch fits, in the order r * n_batch + n (row r, batch n),
+            in the optimizer (scaled) space.
+        """
+        results = []
+        for rows in self._chunks(patient_counts.shape[0]):
+            resampling = Resampling.from_counts(
+                patient_counts=patient_counts[rows], patient=dataset.patient
+            )
+            results.append(
+                newton(
+                    loss=loss(bootstrap=resampling, penalty=penalties[rows]),
+                    start=self._init_rows(
+                        init, len(resampling) * n_batch, n_covariates
+                    ),
+                    maxiter=self.maxiter,
+                    eps=self.eps,
+                    verbosity=self.verbosity,
+                )
+            )
+        return SimpleNamespace(
+            **{
+                key: torch.cat([getattr(res, key) for res in results], dim=0)
+                for key in ("x", "fun", "hess", "imat", "std")
+            }
+        )
+
+    def _loglik_rows(self, *, dataset, loss, patient_counts, coef, n_batch):
+        """Unpenalized log-likelihood of each row's weighted data, at given coefficients.
+
+        Args:
+            dataset, loss: as built by `_prepare()`.
+            patient_counts ((R, P) int64 tensor): as in `_fit_rows()`.
+            coef ((R * n_batch, D) tensor): coefficients in the optimizer
+                (scaled) space, in the order r * n_batch + n.
+            n_batch (int): as in `_prepare()`.
+
+        Returns:
+            (R * n_batch,) tensor.
+        """
+        D = coef.shape[-1]
+        logliks = []
+        with torch.no_grad():
+            for rows in self._chunks(patient_counts.shape[0]):
+                resampling = Resampling.from_counts(
+                    patient_counts=patient_counts[rows], patient=dataset.patient
+                )
+                no_penalty = coef.new_zeros((len(resampling), D, D))
+                fits = slice(rows.start * n_batch, rows.stop * n_batch)
+                objective = loss(bootstrap=resampling, penalty=no_penalty)
+                logliks.append(-objective(coef[fits]))
+        return torch.cat(logliks, dim=0)
+
+    @staticmethod
+    def _cv_folds(dataset, n_folds, seed):
+        """(P,) fold of each patient: patient-level folds, stratified by batch and event.
+
+        Within each group of patients (same batch, with or without an event),
+        the patients are shuffled and dealt in turn to the folds, so that every
+        fold gets its share of the events of every batch. The dealing goes on
+        from one group to the next, so that the folds have balanced sizes.
+        """
+        n_patients = int(dataset.patient.max()) + 1
+        if not 2 <= n_folds <= n_patients:
+            msg = (
+                f"n_folds should be between 2 and the number of patients "
+                f"({n_patients}). Received {n_folds}."
+            )
+            raise ValueError(msg)
+        has_event = np.zeros(n_patients, dtype=bool)
+        has_event[numpy(dataset.patient[dataset.event == 1])] = True
+        batch = numpy(dataset.batch)
+
+        rng = np.random.default_rng(seed)
+        folds = np.empty(n_patients, dtype=np.int64)
+        dealt = 0
+        for b in np.unique(batch):
+            for event in (True, False):
+                members = np.flatnonzero((batch == b) & (has_event == event))
+                rng.shuffle(members)
+                folds[members] = (dealt + np.arange(len(members))) % n_folds
+                dealt += len(members)
+        return folds
+
+    @typecheck
+    def fit_cv(
+        self,
+        covariates: Float64Array["intervals covariates"],
+        stop: Int64Array["intervals"],
+        *,
+        alphas: list,
+        n_folds: Int = 5,
+        seed: Int = 0,
+        start: Int64Array["intervals"] | None = None,
+        event: Int64Array["intervals"] | None = None,
+        patient: Int64Array["intervals"] | None = None,
+        strata: Int64Array["intervals"] | None = None,
+        batch: Int64Array["patient"] | None = None,
+        init: Float64Array["covariates"] | None = None,
+    ):
+        """Selects the penalty of a grid by K-fold cross-validation.
+
+        The patients are split into K = `n_folds` folds (stratified by batch
+        and by event, see `_cv_folds`). For each penalty θ of the grid and
+        each fold k, the model is fitted without the patients of fold k, giving
+        β_k(θ), and scored with the cross-validated partial log-likelihood of
+        Verweij & van Houwelingen (1993):
+
+            CVPL(θ) = Σ_k [ loglik(β_k(θ)) - loglik_k(β_k(θ)) ]
+
+        where loglik uses all the patients and loglik_k all but those of fold
+        k. Each term is the contribution of the patients of fold k, with the
+        risk sets of the full data: the partial likelihood of fold k alone
+        would suffer from its small risk sets.
+
+        The L * K fits are batched, by chunks of `batchsize` rows. The model's
+        own `alpha` is ignored.
+
+        Args:
+            covariates, stop, start, event, patient, strata, batch, init:
+                see `fit()`. Folds are made of patients: all the intervals of
+                a patient are in the same fold.
+            alphas (list): the L penalties, as in `fit_grid()`.
+            n_folds (int): number of folds K, between 2 and the number of
+                patients. Defaults to 5.
+            seed (int): seed of the random split into folds. Defaults to 0.
+
+        Results are stored as attributes: ``cv_folds_`` (P,), the fold of each
+        patient id; ``cv_coef_grid_`` (L, K, n_batch, D), the coefficients
+        fitted without each fold; ``cv_by_fold_grid_`` (L, K, n_batch), the
+        terms of CVPL; ``cv_grid_`` (L, n_batch) = -2 CVPL, the
+        cross-validated deviance (lower is better); ``theta_grid_``,
+        ``penalty_names_``; and the selection ``best_index_`` (n_batch,) and
+        ``best_theta_`` (n_batch, J), as in `fit_grid()`.
+        """
+        dataset, _means, scales, n_batch, n_covariates, _mode, loss, _ = self._prepare(
+            covariates=covariates,
+            stop=stop,
+            start=start,
+            event=event,
+            patient=patient,
+            strata=strata,
+            batch=batch,
+        )
+        grid, theta_grid, penalty_grid = self._penalty_grid(alphas, n_covariates)
+        L, K = len(grid), n_folds
+
+        folds = torch.as_tensor(
+            self._cv_folds(dataset, n_folds, seed), device=self.device
+        )
+        # (K, P): 1 for the patients used to fit without fold k, 0 for fold k.
+        train = folds.view(1, -1) != torch.arange(K, device=self.device).view(-1, 1)
+        train = train.long()
+
+        # One row per (penalty l, fold k), in the order l * K + k: ----------------------
+        patient_counts = train.repeat(L, 1)  # (L * K, P)
+        penalties = penalty_grid.repeat_interleave(K, dim=0)  # (L * K, D, D)
+        res = self._fit_rows(
+            dataset=dataset,
+            loss=loss,
+            patient_counts=patient_counts,
+            penalties=penalties,
+            init=init,
+            n_batch=n_batch,
+            n_covariates=n_covariates,
+        )
+
+        # CVPL terms: loglik on all the patients minus loglik on the training ----------
+        # patients, both unpenalized, at the coefficients fitted without fold k.
+        penalty, _ = self._penalty_stats(
+            coef=res.x,
+            imat=res.imat,
+            penalty_tensor=penalties.repeat_interleave(n_batch, dim=0),
+            scales=scales,
+        )
+        loglik_train = -res.fun + penalty
+        loglik_all = self._loglik_rows(
+            dataset=dataset,
+            loss=loss,
+            patient_counts=torch.ones_like(patient_counts),
+            coef=res.x,
+            n_batch=n_batch,
+        )
+        cvpl_terms = (loglik_all - loglik_train).reshape(L, K, n_batch)
+
+        coef = res.x if scales is None else res.x * scales
+        self.penalty_names_ = [block.name for block in grid[0]]
+        self.theta_grid_ = theta_grid
+        self.cv_folds_ = numpy(folds)
+        self.cv_coef_grid_ = numpy(coef.reshape(L, K, n_batch, n_covariates))
+        self.cv_by_fold_grid_ = numpy(cvpl_terms)
+        self.cv_grid_ = -2 * self.cv_by_fold_grid_.sum(axis=1)  # (L, n_batch)
+        self.best_index_ = np.argmin(self.cv_grid_, axis=0)
+        self.best_theta_ = theta_grid[self.best_index_]
+        return self
+
     @typecheck
     def fit_grid(
         self,
@@ -573,49 +829,21 @@ class CoxPHSurvivalAnalysis:
             batch=batch,
         )
 
-        # The L penalties, as lists of blocks with the same structure: --------------------
-        if len(alphas) == 0:
-            msg = "alphas should contain at least one penalty."
-            raise ValueError(msg)
-        grid = [penalties_from_alpha(alpha, n_covariates) for alpha in alphas]
-        if not all(same_blocks(grid[0], blocks) for blocks in grid[1:]):
-            msg = (
-                "All the penalties of the grid should have the same blocks "
-                "(names, indices and S): only their strengths θ may differ."
-            )
-            raise ValueError(msg)
-        L, J = len(grid), len(grid[0])
+        grid, theta_grid, penalty_grid = self._penalty_grid(alphas, n_covariates)
+        L, J = theta_grid.shape
 
-        # (L, D, D): one penalty matrix per value of the grid.
-        penalty_grid = torch.tensor(
-            np.stack([penalty_matrix(blocks, n_covariates) for blocks in grid]),
-            dtype=self.dtype,
-            device=self.device,
-        )
-        theta_grid = np.array([[b.theta for b in blocks] for blocks in grid])
-        theta_grid = theta_grid.reshape(L, J)
-
-        # L copies of the original sample, one per penalty: --------------------------------
-        jobs = Resampling(
-            indices=dataset.patient_unique.view(1, -1).repeat(L, 1),
-            patient=dataset.patient,
-        )
-
-        if init is None:
-            init_tensor = torch.zeros(
-                (L * n_batch, n_covariates), dtype=self.dtype, device=self.device
-            )
-        else:
-            init_tensor = torch.tensor(init, dtype=self.dtype, device=self.device)
-            assert init_tensor.shape == (n_covariates,)
-            init_tensor = init_tensor.repeat(L * n_batch, 1)
-
-        res = newton(
-            loss=loss(bootstrap=jobs, penalty=penalty_grid),
-            start=init_tensor,
-            maxiter=self.maxiter,
-            eps=self.eps,
-            verbosity=self.verbosity,
+        # L copies of the original sample (each patient counts once), one per penalty:
+        n_patients = int(dataset.patient.max()) + 1
+        res = self._fit_rows(
+            dataset=dataset,
+            loss=loss,
+            patient_counts=torch.ones(
+                (L, n_patients), dtype=torch.int64, device=self.device
+            ),
+            penalties=penalty_grid,
+            init=init,
+            n_batch=n_batch,
+            n_covariates=n_covariates,
         )
 
         # Statistics: the Newton results have one row per (penalty l, batch n), ----------
