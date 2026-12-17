@@ -13,7 +13,7 @@ Keeping S_j and θ_j apart (instead of storing only the summed matrix) is
 what makes it possible to select each θ_j by cross-validation or REML.
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import numpy as np
 
@@ -201,3 +201,40 @@ def log_pseudo_det(penalties, n_coef):
     eigvals = np.linalg.eigvalsh(penalty_matrix(penalties, n_coef))
     positive = eigvals[eigvals > _TOL * max(1.0, eigvals.max())]
     return float(np.sum(np.log(positive)))
+
+
+def with_thetas(penalties, thetas):
+    """The same blocks, with new strengths θ (one per block)."""
+    return [
+        replace(block, theta=theta)
+        for block, theta in zip(penalties, thetas, strict=True)
+    ]
+
+
+def pinv_traces(penalties, n_coef):
+    """tr(S⁻ S_j) for each block j, with S⁻ the pseudo-inverse of S = Σ_j θ_j S_j.
+
+    This is the first term of the Fellner-Schall update of θ_j.
+
+    - Disjoint blocks: S⁻ is block-diagonal with blocks (θ_j S_j)⁻, and
+      tr((θ_j S_j)⁻ S_j) = rank(S_j) / θ_j.
+    - Overlapping blocks: S⁻ from the eigenvalues of the total matrix.
+
+    Every θ_j must be > 0.
+    """
+    if any(block.theta <= 0 for block in penalties):
+        msg = "pinv_traces needs strengths θ > 0."
+        raise ValueError(msg)
+    indices = np.concatenate([block.indices for block in penalties])
+    if len(np.unique(indices)) == len(indices):  # disjoint blocks
+        return np.array([block.rank / block.theta for block in penalties])
+
+    eigvals, eigvecs = np.linalg.eigh(penalty_matrix(penalties, n_coef))
+    keep = eigvals > _TOL * max(1.0, eigvals.max())
+    S_pinv = (eigvecs[:, keep] / eigvals[keep]) @ eigvecs[:, keep].T
+    return np.array(
+        [
+            np.trace(S_pinv[np.ix_(block.indices, block.indices)] @ block.S)
+            for block in penalties
+        ]
+    )

@@ -13,6 +13,7 @@ by our R survivalGPU package via reticulate.
 # We use functools.partial
 
 # Python >= 3.7:
+import warnings
 from contextlib import nullcontext
 from types import SimpleNamespace
 
@@ -33,9 +34,11 @@ from .penalties import (
     log_pseudo_det,
     penalties_from_alpha,
     penalty_matrix,
+    pinv_traces,
     same_blocks,
+    with_thetas,
 )
-from .selection import aic, bic, laml
+from .selection import aic, bic, fellner_schall_update, laml
 from .typecheck import (
     Bool,
     Float64Array,
@@ -769,6 +772,212 @@ class CoxPHSurvivalAnalysis:
         self.cv_grid_ = -2 * self.cv_by_fold_grid_.sum(axis=1)  # (L, n_batch)
         self.best_index_ = np.argmin(self.cv_grid_, axis=0)
         self.best_theta_ = theta_grid[self.best_index_]
+        return self
+
+    def _batch_penalty_tensor(self, blocks, thetas, n_coef):
+        """(n_batch, D, D) tensor: the penalty of each batch, with its own θ."""
+        return torch.tensor(
+            np.stack(
+                [penalty_matrix(with_thetas(blocks, t), n_coef) for t in thetas]
+            ),
+            dtype=self.dtype,
+            device=self.device,
+        )
+
+    @typecheck
+    def fit_reml(
+        self,
+        covariates: Float64Array["intervals covariates"],
+        stop: Int64Array["intervals"],
+        *,
+        start: Int64Array["intervals"] | None = None,
+        event: Int64Array["intervals"] | None = None,
+        patient: Int64Array["intervals"] | None = None,
+        strata: Int64Array["intervals"] | None = None,
+        batch: Int64Array["patient"] | None = None,
+        init: Float64Array["covariates"] | None = None,
+        max_iter: Int = 100,
+        tol: Real = 1e-6,
+        theta_bounds: tuple[Real, Real] = (1e-8, 1e8),
+    ):
+        """Fits the model, with the strengths θ of its penalty blocks selected by REML.
+
+        The blocks are those of `alpha` (see `survivalgpu.penalties`), and
+        their θ are the starting values (a θ of 0 starts at 1). Each batch
+        gets its own θ. The θ are updated with the Fellner-Schall iterations
+        (Wood & Fasiolo, 2017):
+
+            θ_j  <-  θ_j · [tr(S⁻ S_j) - tr((H + S)⁻¹ S_j)] / (βᵀ S_j β)
+
+        with a refit of the model after each update, until the largest change
+        of log θ is below `tol`. If an update increases the REML score of a
+        batch, its step is halved (in log θ), up to 10 times.
+
+        Args:
+            covariates, stop, start, event, patient, strata, batch, init:
+                see `fit()`.
+            max_iter (int): maximum number of Fellner-Schall updates.
+            tol (float): stop when max |Δ log θ| < tol.
+            theta_bounds ((float, float)): θ is kept in [low, high]. A θ that
+                reaches a bound is reported in ``at_boundary_``: e.g. the high
+                bound means that the data ask for an infinite penalty.
+
+        Results are stored as attributes:
+            - the selection: ``theta_`` (n_batch, J), ``penalty_names_``,
+              ``reml_`` (n_batch,), ``at_boundary_`` (n_batch, J),
+              ``converged_``, ``n_iter_``, and the path of the iterations
+              ``theta_path_`` (n_iter + 1, n_batch, J) and ``reml_path_``
+              (n_iter + 1, n_batch).
+            - the fit with the selected θ, as after `fit()`: ``coef_``,
+              ``std_``, ``loglik_`` (unpenalized), ``penalty_``, ``edf_``,
+              ``penalty_by_block_``, ``edf_by_block_``, ``hessian_``,
+              ``imat_``.
+        """
+        dataset, _means, scales, n_batch, n_covariates, _mode, loss, _ = self._prepare(
+            covariates=covariates,
+            stop=stop,
+            start=start,
+            event=event,
+            patient=patient,
+            strata=strata,
+            batch=batch,
+        )
+        blocks = self._penalties(n_covariates)
+        if not blocks:
+            msg = "fit_reml needs at least one penalty block: set alpha."
+            raise ValueError(msg)
+        low, high = theta_bounds
+        if not 0 < low < high:
+            msg = f"theta_bounds should satisfy 0 < low < high. Received {theta_bounds}."
+            raise ValueError(msg)
+        J = len(blocks)
+        n_patients = int(dataset.patient.max()) + 1
+        original_sample = torch.ones(
+            (1, n_patients), dtype=torch.int64, device=self.device
+        )
+
+        def fit_at(thetas):
+            """Fits the n_batch models, each with its θ: (n_batch, J) array."""
+            penalty = self._batch_penalty_tensor(blocks, thetas, n_covariates)
+            res = self._fit_rows(
+                dataset=dataset,
+                loss=loss,
+                patient_counts=original_sample,
+                penalties=penalty.unsqueeze(0),  # (1 row, n_batch, D, D)
+                init=init,
+                n_batch=n_batch,
+                n_covariates=n_covariates,
+            )
+            pen, edf = self._penalty_stats(
+                coef=res.x, imat=res.imat, penalty_tensor=penalty, scales=scales
+            )
+            pen_by_block, edf_by_block = self._block_stats(
+                coef=res.x,
+                imat=res.imat,
+                penalties=blocks,
+                penalty_tensor=penalty,
+                scales=scales,
+                thetas=torch.tensor(thetas, dtype=self.dtype, device=self.device),
+            )
+            # Natural scale of the covariates (see `_rescale`):
+            coef, std, hessian, imat = res.x, res.std, res.hess, res.imat
+            if scales is not None:
+                scales_2 = scales.view(-1, 1) * scales.view(1, -1)
+                coef, std = coef * scales, std * scales
+                hessian, imat = hessian / scales_2, imat * scales_2
+            fitted = SimpleNamespace(
+                coef=numpy(coef),
+                std=numpy(std),
+                loglik=numpy(-res.fun + pen),
+                penalty=numpy(pen),
+                edf=numpy(edf),
+                penalty_by_block=numpy(pen_by_block),
+                edf_by_block=numpy(edf_by_block),
+                hessian=numpy(hessian),
+                imat=numpy(imat),
+            )
+            fitted.reml = laml(
+                loglik=fitted.loglik,
+                penalty=fitted.penalty,
+                hessian=fitted.hessian,
+                log_det_penalty=np.array(
+                    [
+                        log_pseudo_det(with_thetas(blocks, t), n_covariates)
+                        for t in thetas
+                    ]
+                ),
+            )
+            return fitted
+
+        def update(thetas, fitted):
+            """The Fellner-Schall update of the θ of each batch, clipped to the bounds."""
+            new = np.empty_like(thetas)
+            for n in range(n_batch):
+                blocks_n = with_thetas(blocks, thetas[n])
+                beta, imat = fitted.coef[n], fitted.imat[n]
+                new[n] = fellner_schall_update(
+                    theta=thetas[n],
+                    trace_pinv=pinv_traces(blocks_n, n_covariates),
+                    trace_imat=[
+                        np.trace(imat[np.ix_(b.indices, b.indices)] @ b.S)
+                        for b in blocks
+                    ],
+                    quad=[beta[b.indices] @ b.S @ beta[b.indices] for b in blocks],
+                )
+            return np.clip(new, low, high)
+
+        # Starting point: the θ of the blocks (0 -> 1), the same for every batch.
+        thetas = np.array([b.theta if b.theta > 0 else 1.0 for b in blocks])
+        thetas = np.clip(np.tile(thetas, (n_batch, 1)), low, high)
+        fitted = fit_at(thetas)
+        theta_path, reml_path = [thetas], [fitted.reml]
+
+        self.converged_ = False
+        for _ in range(max_iter):
+            proposal = update(thetas, fitted)
+            for _ in range(10):  # halve the steps that increase the REML score
+                new_fitted = fit_at(proposal)
+                # Near the optimum, V barely changes: only an increase above
+                # its numerical noise (relative 1e-8) is a real increase.
+                worse = new_fitted.reml > fitted.reml + 1e-8 * np.abs(fitted.reml)
+                if not worse.any():
+                    break
+                proposal[worse] = np.sqrt(thetas[worse] * proposal[worse])
+            step = np.abs(np.log(proposal) - np.log(thetas)).max()
+            thetas, fitted = proposal, new_fitted
+            theta_path.append(thetas)
+            reml_path.append(fitted.reml)
+            if step < tol:
+                self.converged_ = True
+                break
+
+        if not self.converged_:
+            warnings.warn(
+                f"fit_reml did not converge in {max_iter} iterations: "
+                f"the last change of log θ was {step:.2e} > tol = {tol}.",
+                stacklevel=2,
+            )
+
+        self.penalty_names_ = [block.name for block in blocks]
+        self.theta_ = thetas
+        self.reml_ = fitted.reml
+        self.at_boundary_ = np.isclose(thetas, low) | np.isclose(thetas, high)
+        self.n_iter_ = len(theta_path) - 1
+        self.theta_path_ = np.stack(theta_path)
+        self.reml_path_ = np.stack(reml_path)
+
+        self.coef_ = fitted.coef
+        self.std_ = fitted.std
+        self.loglik_ = fitted.loglik
+        self.penalty_ = fitted.penalty
+        self.edf_ = fitted.edf
+        self.penalty_by_block_ = fitted.penalty_by_block
+        self.edf_by_block_ = fitted.edf_by_block
+        self.hessian_ = fitted.hessian
+        self.imat_ = fitted.imat
+
+        assert self.theta_.shape == (n_batch, J)
+        assert self.coef_.shape == (n_batch, n_covariates)
         return self
 
     @typecheck

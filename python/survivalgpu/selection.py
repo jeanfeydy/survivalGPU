@@ -59,3 +59,27 @@ def laml(*, loglik, penalty, hessian, log_det_penalty):
         + 0.5 * log_det_hessian
         - 0.5 * np.asarray(log_det_penalty)
     )
+
+
+def fellner_schall_update(*, theta, trace_pinv, trace_imat, quad):
+    """One Fellner-Schall update of the strengths θ_j (Wood & Fasiolo, 2017).
+
+        θ_j  <-  θ_j · [tr(S⁻ S_j) - tr((H + S)⁻¹ S_j)] / (βᵀ S_j β)
+
+    Its fixed points are the stationary points of the REML score. For a
+    ridge on r coefficients, it reads θ <- edf / ‖β‖², with edf = r - θ
+    tr((H + S)⁻¹): the prior variance 1/θ is matched to the size of β.
+
+    Args:
+        theta, trace_pinv, trace_imat, quad ((..., J) arrays): θ_j,
+            tr(S⁻ S_j), tr((H + S)⁻¹ S_j) and βᵀ S_j β for each block j.
+
+    Returns:
+        (..., J) array: the new θ. It is +inf when βᵀ S_j β = 0 (β lies in the
+        null space of S_j: the data ask for an infinite penalty), and 0 when
+        the numerator is <= 0. The caller clips it to its bounds.
+    """
+    theta, quad = np.asarray(theta), np.asarray(quad)
+    numerator = np.maximum(np.asarray(trace_pinv) - np.asarray(trace_imat), 0.0)
+    safe_quad = np.where(quad > 0, quad, 1.0)
+    return np.where(quad > 0, theta * numerator / safe_quad, np.inf)
