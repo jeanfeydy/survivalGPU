@@ -71,7 +71,9 @@ class CoxPHSurvivalAnalysis:
         bootstrap (int): Number of bootstrap samples to use.
         batchsize (int): Number of bootstrap samples to process in parallel.
         maxiter (int): Maximum number of Newton iterations.
-        eps (float): Convergence tolerance.
+        eps (float): Convergence tolerance: Newton stops when its decrement
+            gᵀ H⁻¹ g / 2 (the decrease of the objective that one more step would
+            bring) is below eps. Defaults to 1e-9, as in R's survival::coxph.
         doscale (bool): Whether to scale the covariates for stability.
         verbosity (int): Verbosity level.
         mode (str or None): One of "unit length", "start zero", "any".
@@ -89,7 +91,7 @@ class CoxPHSurvivalAnalysis:
         | list[QuadraticPenalty] = 0.0,
         ties: Literal["efron", "breslow"] = "efron",
         maxiter: Int = 20,
-        eps: Real = 1e-5,
+        eps: Real = 1e-9,
         doscale: Bool = False,
         verbosity: Int = 0,
         mode: Literal["unit length", "start zero", "any"] | None = None,
@@ -562,7 +564,16 @@ class CoxPHSurvivalAnalysis:
         return [slice(first, first + size) for first in range(0, n_rows, size)]
 
     def _fit_rows(
-        self, *, dataset, loss, patient_counts, penalties, init, n_batch, n_covariates
+        self,
+        *,
+        dataset,
+        loss,
+        patient_counts,
+        penalties,
+        init,
+        n_batch,
+        n_covariates,
+        start=None,
     ):
         """Fits one penalized model per row, in a batched Newton optimization.
 
@@ -576,6 +587,9 @@ class CoxPHSurvivalAnalysis:
             penalties ((R, D, D) tensor): the penalty matrix of each row.
             init ((D,) array or None): starting point of every fit.
             n_batch, n_covariates (int): as in `_prepare()`.
+            start ((R * n_batch, D) tensor, optional): one starting point per
+                fit, in the optimizer (scaled) space, e.g. the solution of a
+                previous fit (warm start). Replaces `init`.
 
         Returns:
             SimpleNamespace with the Newton results x, fun, hess, imat, std of
@@ -587,12 +601,16 @@ class CoxPHSurvivalAnalysis:
             resampling = Resampling.from_counts(
                 patient_counts=patient_counts[rows], patient=dataset.patient
             )
+            if start is None:
+                start_rows = self._init_rows(
+                    init, len(resampling) * n_batch, n_covariates
+                )
+            else:
+                start_rows = start[rows.start * n_batch : rows.stop * n_batch]
             results.append(
                 newton(
                     loss=loss(bootstrap=resampling, penalty=penalties[rows]),
-                    start=self._init_rows(
-                        init, len(resampling) * n_batch, n_covariates
-                    ),
+                    start=start_rows,
                     maxiter=self.maxiter,
                     eps=self.eps,
                     verbosity=self.verbosity,
@@ -856,8 +874,11 @@ class CoxPHSurvivalAnalysis:
             (1, n_patients), dtype=torch.int64, device=self.device
         )
 
-        def fit_at(thetas):
-            """Fits the n_batch models, each with its θ: (n_batch, J) array."""
+        def fit_at(thetas, start=None):
+            """Fits the n_batch models, each with its θ: (n_batch, J) array.
+
+            `start`: the solution of a previous fit (warm start), or None.
+            """
             penalty = self._batch_penalty_tensor(blocks, thetas, n_covariates)
             res = self._fit_rows(
                 dataset=dataset,
@@ -867,6 +888,7 @@ class CoxPHSurvivalAnalysis:
                 init=init,
                 n_batch=n_batch,
                 n_covariates=n_covariates,
+                start=start,
             )
             pen, edf = self._penalty_stats(
                 coef=res.x, imat=res.imat, penalty_tensor=penalty, scales=scales
@@ -886,6 +908,7 @@ class CoxPHSurvivalAnalysis:
                 coef, std = coef * scales, std * scales
                 hessian, imat = hessian / scales_2, imat * scales_2
             fitted = SimpleNamespace(
+                x=res.x,  # the solution in the optimizer space, for warm starts
                 coef=numpy(coef),
                 std=numpy(std),
                 loglik=numpy(-res.fun + pen),
@@ -936,7 +959,8 @@ class CoxPHSurvivalAnalysis:
         for _ in range(max_iter):
             proposal = update(thetas, fitted)
             for _ in range(10):  # halve the steps that increase the REML score
-                new_fitted = fit_at(proposal)
+                # Warm start: the new θ are close, so is the new solution.
+                new_fitted = fit_at(proposal, start=fitted.x)
                 # Near the optimum, V barely changes: only an increase above
                 # its numerical noise (relative 1e-8) is a real increase.
                 worse = new_fitted.reml > fitted.reml + 1e-8 * np.abs(fitted.reml)

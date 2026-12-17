@@ -54,3 +54,55 @@ def test_newton_coxph():
     print(f"Value: {numpy(res.fun)}")
     print("Should be equal to -0.275057 and 0.97509")
     print("")
+
+
+# Early stopping (Newton decrement below eps) ===========================================
+
+
+def quartic_loss(b):
+    """Separable convex problems, one per row, with minimum at b = 1."""
+    return ((b - 1) ** 4 + (b - 1) ** 2).sum(dim=1)
+
+
+def test_newton_stops_when_converged():
+    start = torch.zeros(1, 2, dtype=torch.float64)
+    res = newton(loss=quartic_loss, start=start, maxiter=50)
+    assert res.iterations < 10  # instead of always 50
+    np.testing.assert_allclose(numpy(res.x), 1.0, atol=1e-12)
+    assert numpy(res.jac).max() < 1e-12  # converged, not stalled
+
+
+def test_newton_maxiter_still_bounds_the_iterations():
+    """With maxiter=k, Newton never goes beyond the k-th iterate."""
+    start = torch.zeros(1, 2, dtype=torch.float64)
+    for k in range(4):
+        res = newton(loss=quartic_loss, start=start, maxiter=k)
+        assert res.iterations == k
+
+
+def test_newton_rows_converge_independently():
+    """Each row stops on its own: the result is the same as solving it alone."""
+    start = torch.tensor([[0.99, 0.99], [-20.0, 30.0]], dtype=torch.float64)
+    together = newton(loss=quartic_loss, start=start, maxiter=100)
+    for row in range(2):
+        alone = newton(
+            loss=quartic_loss, start=start[row : row + 1], maxiter=100
+        )
+        np.testing.assert_allclose(numpy(together.x[row]), numpy(alone.x[0]))
+
+
+def test_newton_warm_start_at_the_optimum():
+    """Started at the optimum: at most one step, and the same solution."""
+    start = torch.ones(3, 2, dtype=torch.float64)
+    res = newton(loss=quartic_loss, start=start, maxiter=50)
+    assert res.iterations <= 1
+    np.testing.assert_allclose(numpy(res.x), 1.0)
+
+
+def test_newton_eps_controls_the_stopping():
+    start = torch.full((1, 2), -10.0, dtype=torch.float64)
+    loose = newton(loss=quartic_loss, start=start, maxiter=100, eps=1e-2)
+    tight = newton(loss=quartic_loss, start=start, maxiter=100, eps=1e-12)
+    assert loose.iterations < tight.iterations
+    # The last step is taken in both cases, so even the loose one is precise:
+    np.testing.assert_allclose(numpy(loose.x), 1.0, atol=1e-3)

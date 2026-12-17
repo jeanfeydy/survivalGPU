@@ -63,8 +63,15 @@ class NewtonResult:
         self.std = self.imat.diagonal(dim1=-2, dim2=-1).sqrt()
 
 
-def newton(*, loss, start, maxiter, eps=1e-9, verbosity=0):  # noqa: ARG001
+def newton(*, loss, start, maxiter, eps=1e-9, verbosity=0):
     """Estimates optimal parameters by minimizing a convex objective function.
+
+    The B problems are solved in parallel. Each one stops as soon as its Newton
+    decrement gᵀ H⁻¹ g / 2 (the decrease of the objective that the next step
+    would bring) is below `eps`: that last step is then taken without checking
+    the objective, which is too flat to decrease measurably in float64, and the
+    problem is left alone. Newton's method converges quadratically, so after
+    this last step the decrement is of the order of eps².
 
     Args:
         loss (function): the convex objective function.
@@ -73,14 +80,17 @@ def newton(*, loss, start, maxiter, eps=1e-9, verbosity=0):  # noqa: ARG001
             scalar values [f(beta[0]), ..., f(beta[B-1])].
         start ((B,D) tensor): initial starting values.
         maxiter (int): maximum number of Newton iterations. If 0, no Newton
-            step is performed: only the score test statistic at `start` is computed.
-        eps (float, optional): unused. Defaults to 1e-9.
+            step is performed: only the score test statistic at `start` is
+            computed. With maxiter=k, the result is at most the k-th iterate.
+        eps (float, optional): tolerance on the Newton decrement. Defaults to 1e-9.
         verbosity (int, optional): level of detail of the logs printed at each
             iteration. Defaults to 0 (no logs).
 
     Returns:
         NewtonResult: the optimization result, with fun, fun_init, x, jac, hess,
             score_test_init, iterations, imat and std attributes.
+            `iterations` is the number of Newton steps of the problem that
+            needed the most.
     """
 
     # Automatic differentiation wrapper to get the derivatives of order 1 and 2:
@@ -105,6 +115,8 @@ def newton(*, loss, start, maxiter, eps=1e-9, verbosity=0):  # noqa: ARG001
     best_values = best_values.to(dtype)
     # Step size "dampener" - once again, B values in parallel:
     rejections = torch.zeros(B, device=candidates.device)  # (B,)
+    # Problems that have converged, and are no longer updated:
+    converged = torch.zeros(B, dtype=torch.bool, device=candidates.device)  # (B,)
     # Break - (B,) vector of bool:
     # break_loop = best_values == rejections  # = (False, False, ..., False)
 
@@ -175,7 +187,7 @@ def newton(*, loss, start, maxiter, eps=1e-9, verbosity=0):  # noqa: ARG001
             break
 
         # Did the values of the loss function decrease?
-        accept = values < best_values  # (B,) boolean vector
+        accept = (values < best_values) & ~converged  # (B,) boolean vector
 
         if verbosity > 0:
             print(f"Iteration {it+1:3d} -- {best_values[0].detach().item():.6e}")
@@ -196,6 +208,17 @@ def newton(*, loss, start, maxiter, eps=1e-9, verbosity=0):  # noqa: ARG001
         best_values[accept] = values[accept]
         best_params[accept] = candidates[accept]
 
+        # Converged problems: the Newton decrement of the new best parameters is
+        # below eps. We take this last step and stop updating them. Not at the
+        # last iteration, so that maxiter=k never goes beyond the k-th iterate.
+        decrement = (steps * grads).sum(-1) / 2  # (B,)
+        newly_converged = accept & (decrement < eps) & (it < maxiter)
+        best_params[newly_converged] = (
+            candidates[newly_converged] - steps[newly_converged]
+        )
+        converged |= newly_converged
+        accept &= ~newly_converged
+
         # If we have accepted a new best value, we obtain our next candidate
         # by making a Hessian-adjusted gradient descent step of size 1:
         candidates.data[accept] = best_params[accept] - steps[accept]
@@ -207,12 +230,18 @@ def newton(*, loss, start, maxiter, eps=1e-9, verbosity=0):  # noqa: ARG001
         # current candidate and the best_params, with a weight
         # that becomes increasingly large if the steps in this direction
         # get rejected several times:
-        rejections[~accept] += 1
+        rejected = ~accept & ~converged
+        rejections[rejected] += 1
         # And try a new candidate:
         closer_steps = (candidates + rejections.view(B, 1) * best_params) / (
             1 + rejections.view(B, 1)
         )
-        candidates.data[~accept] = closer_steps[~accept]
+        candidates.data[rejected] = closer_steps[rejected]
+
+        if converged.all():
+            # The best parameters now hold the step taken at this iteration:
+            it += 1  # noqa: PLW2901
+            break
 
 
     # Recompute the local descriptors at the optimum:

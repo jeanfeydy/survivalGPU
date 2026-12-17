@@ -99,21 +99,14 @@ def ridge(indices, theta=1.0, name="ridge"):
     )
 
 
-# Newton converges in fewer than 8 iterations on these small problems: 10
-# instead of the default 20 halves the run time, with the same results.
-MAXITER = 10
-
-
 def fit_reml(X, stop, event, blocks, **kwargs):
     model_kwargs = {k: kwargs.pop(k) for k in ("doscale",) if k in kwargs}
-    model = CoxPHSurvivalAnalysis(
-        alpha=blocks, device="cpu", maxiter=MAXITER, **model_kwargs
-    )
+    model = CoxPHSurvivalAnalysis(alpha=blocks, device="cpu", **model_kwargs)
     return model.fit_reml(X, stop, event=event, **kwargs)
 
 
 def reml_on_grid(X, stop, event, blocks_grid):
-    return CoxPHSurvivalAnalysis(device="cpu", maxiter=MAXITER).fit_grid(
+    return CoxPHSurvivalAnalysis(device="cpu").fit_grid(
         X, stop, event=event, alphas=blocks_grid
     )
 
@@ -221,9 +214,7 @@ def test_final_fit_is_the_fit_with_the_selected_theta(
 ):
     model = two_blocks_fit
     ref = CoxPHSurvivalAnalysis(
-        alpha=with_thetas(two_blocks, model.theta_[0]),
-        device="cpu",
-        maxiter=MAXITER,
+        alpha=with_thetas(two_blocks, model.theta_[0]), device="cpu"
     )
     ref.fit(*data[:2], event=data[2])
     for attr in ("coef_", "loglik_", "edf_", "edf_by_block_", "imat_"):
@@ -244,7 +235,7 @@ def test_one_theta_per_batch():
     )
     batch = (np.arange(400) >= 200).astype(np.int64)
     model = CoxPHSurvivalAnalysis(
-        alpha=[ridge([0, 1, 2])], device="cpu", maxiter=MAXITER
+        alpha=[ridge([0, 1, 2])], device="cpu"
     ).fit_reml(X, stop, event=event, patient=np.arange(400), batch=batch)
     assert model.theta_.shape == (2, 1)
     alone = fit_reml(X1, stop1, event1, [ridge([0, 1, 2])])

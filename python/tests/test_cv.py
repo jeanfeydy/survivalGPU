@@ -134,7 +134,9 @@ def test_folds_keep_the_intervals_of_a_patient_together():
     )  # the intervals of the patients not in fold 0
     ref = CoxPHSurvivalAnalysis(alpha=1.0, device="cpu")
     ref.fit(X[kept], stop[kept], start=start[kept], event=event[kept])
-    np.testing.assert_allclose(model.cv_coef_grid_[0, 0], ref.coef_, rtol=1e-6)
+    np.testing.assert_allclose(
+        model.cv_coef_grid_[0, 0], ref.coef_, rtol=1e-10
+    )
 
 
 def test_folds_depend_on_the_seed_only():
@@ -166,10 +168,8 @@ def test_fold_fits_equal_fits_without_the_fold(ties):
             kept = model.cv_folds_[patient] != k
             ref = CoxPHSurvivalAnalysis(ties=ties, alpha=theta, device="cpu")
             ref.fit(X[kept], stop[kept], event=event[kept])
-            # Equal up to the precision of Newton: it stops when a step no
-            # longer decreases the objective in float64, ~1e-8 on the coefficients.
             np.testing.assert_allclose(
-                model.cv_coef_grid_[l, k], ref.coef_, rtol=1e-6, atol=1e-8
+                model.cv_coef_grid_[l, k], ref.coef_, rtol=1e-10, atol=1e-12
             )
 
 
