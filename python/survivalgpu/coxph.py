@@ -29,10 +29,12 @@ from .datasets import SurvivalDataset
 from .optimizers import newton
 from .penalties import (
     QuadraticPenalty,
+    log_pseudo_det,
     penalties_from_alpha,
     penalty_matrix,
     same_blocks,
 )
+from .selection import aic, bic, laml
 from .typecheck import (
     Bool,
     Float64Array,
@@ -520,6 +522,7 @@ class CoxPHSurvivalAnalysis:
         stop: Int64Array["intervals"],
         *,
         alphas: list,
+        criterion: Literal["aic", "bic", "reml"] = "reml",
         start: Int64Array["intervals"] | None = None,
         event: Int64Array["intervals"] | None = None,
         patient: Int64Array["intervals"] | None = None,
@@ -542,6 +545,9 @@ class CoxPHSurvivalAnalysis:
                 They must all have the same blocks (same names, indices and
                 S): only their strengths θ may differ. To include θ = 0 in
                 the grid, give the blocks themselves, with theta=0.
+            criterion (str): how to select the best penalty of the grid, for
+                each batch: "aic", "bic" or "reml" (see `selection.py`).
+                The three criteria are computed in any case. Defaults to "reml".
 
         Results are stored as attributes, with a leading axis of size L:
         ``coef_grid_``, ``std_grid_`` (L, n_batch, D); ``loglik_grid_``
@@ -550,6 +556,12 @@ class CoxPHSurvivalAnalysis:
         ``hessian_grid_``, ``imat_grid_`` (L, n_batch, D, D);
         ``theta_grid_`` (L, J), the strength of each block in each fit; and
         ``penalty_names_``, the names of the J blocks.
+
+        Scores of each fit, lower is better: ``aic_grid_``, ``bic_grid_``,
+        ``reml_grid_`` (L, n_batch), with ``n_events_`` (n_batch,) used by the
+        BIC. The selection, for each batch: ``best_index_`` (n_batch,), the
+        index in the grid of the lowest score for `criterion`, and
+        ``best_theta_`` (n_batch, J), the strengths of its blocks.
         """
         dataset, _means, scales, n_batch, n_covariates, _mode, loss, _ = self._prepare(
             covariates=covariates,
@@ -647,8 +659,39 @@ class CoxPHSurvivalAnalysis:
         self.hessian_grid_ = per_penalty(hessian)
         self.imat_grid_ = per_penalty(imat)
 
+        # Scores of each fit, and selection: ---------------------------------------------
+        # Number of events in each batch, for the BIC:
+        self.n_events_ = numpy(
+            torch.bincount(
+                dataset.batch_intervals[dataset.event == 1], minlength=n_batch
+            )
+        ).astype(np.float64)
+        # log |S|₊ only depends on the penalty: one value per fit of the grid.
+        log_det_penalty = np.array(
+            [log_pseudo_det(blocks, n_covariates) for blocks in grid]
+        )
+        self.aic_grid_ = aic(self.loglik_grid_, self.edf_grid_)
+        self.bic_grid_ = bic(self.loglik_grid_, self.edf_grid_, self.n_events_)
+        self.reml_grid_ = laml(
+            loglik=self.loglik_grid_,
+            penalty=self.penalty_grid_,
+            hessian=self.hessian_grid_,
+            log_det_penalty=log_det_penalty[:, None],  # (L, 1), for all batches
+        )
+
+        self.criterion_ = criterion
+        scores = {
+            "aic": self.aic_grid_,
+            "bic": self.bic_grid_,
+            "reml": self.reml_grid_,
+        }[criterion]
+        self.best_index_ = np.argmin(scores, axis=0)  # (n_batch,)
+        self.best_theta_ = theta_grid[self.best_index_]  # (n_batch, J)
+
         assert self.coef_grid_.shape == (L, n_batch, n_covariates)
         assert self.loglik_grid_.shape == (L, n_batch)
+        assert self.reml_grid_.shape == (L, n_batch)
+        assert self.best_theta_.shape == (n_batch, J)
         assert self.edf_by_block_grid_.shape == (L, n_batch, J)
         assert self.imat_grid_.shape == (L, n_batch, n_covariates, n_covariates)
         return self

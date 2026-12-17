@@ -76,6 +76,13 @@ class QuadraticPenalty:
         eigvals = np.linalg.eigvalsh(self.S)
         return int(np.sum(eigvals > _TOL * max(1.0, eigvals.max())))
 
+    @property
+    def log_pdet(self):
+        """log of the pseudo-determinant of S: Σ log(λ) over its nonzero eigenvalues λ."""
+        eigvals = np.linalg.eigvalsh(self.S)
+        positive = eigvals[eigvals > _TOL * max(1.0, eigvals.max())]
+        return float(np.sum(np.log(positive)))
+
     def embed(self, n_coef):
         """θ S placed at [indices, indices] in a (n_coef, n_coef) zero matrix."""
         if self.indices.max() >= n_coef:
@@ -165,3 +172,32 @@ def same_blocks(penalties_a, penalties_b):
         and np.array_equal(a.S, b.S)
         for a, b in zip(penalties_a, penalties_b, strict=True)
     )
+
+
+def log_pseudo_det(penalties, n_coef):
+    """log |Σ_j θ_j S_j|₊, the log pseudo-determinant of the total penalty.
+
+    It is the log of the product of the nonzero eigenvalues: the penalty is
+    not invertible in general (unpenalized coefficients, null space of a
+    difference penalty), so the plain determinant would be 0.
+
+    - Disjoint blocks: log |S|₊ = Σ_j (rank_j · log θ_j + log |S_j|₊), exact
+      and cheap. A block with θ_j = 0 gives -inf (an infinitely flat prior).
+    - Overlapping blocks: computed from the eigenvalues of the total matrix.
+    - No block: 0.
+    """
+    if not penalties:
+        return 0.0
+    indices = np.concatenate([block.indices for block in penalties])
+    if len(np.unique(indices)) == len(indices):  # disjoint blocks
+        if any(block.theta == 0 for block in penalties):
+            return -np.inf
+        return float(
+            sum(
+                block.rank * np.log(block.theta) + block.log_pdet
+                for block in penalties
+            )
+        )
+    eigvals = np.linalg.eigvalsh(penalty_matrix(penalties, n_coef))
+    positive = eigvals[eigvals > _TOL * max(1.0, eigvals.max())]
+    return float(np.sum(np.log(positive)))

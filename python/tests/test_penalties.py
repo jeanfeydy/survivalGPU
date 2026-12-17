@@ -2,6 +2,7 @@ import numpy as np
 import pytest
 from survivalgpu.penalties import (
     QuadraticPenalty,
+    log_pseudo_det,
     penalties_from_alpha,
     penalty_matrix,
     same_blocks,
@@ -139,3 +140,52 @@ def test_same_blocks_ignores_theta_only():
     assert not same_blocks([block()], [block(name="b")])
     assert not same_blocks([block()], [block(indices=(0, 2))])
     assert not same_blocks([block()], [block(S=2 * np.eye(2))])
+
+
+# log |S|₊ ================================================================================
+
+
+def test_log_pdet():
+    assert QuadraticPenalty(indices=[0, 1], S=np.eye(2)).log_pdet == 0.0
+    S = difference_penalty(n_atoms=6, diff_order=2)
+    eigvals = np.linalg.eigvalsh(S)
+    expected = np.sum(np.log(eigvals[eigvals > 1e-8]))  # the 4 nonzero ones
+    assert QuadraticPenalty(
+        indices=np.arange(6), S=S
+    ).log_pdet == pytest.approx(expected)
+
+
+def _log_pdet_of_total(blocks, n_coef):
+    eigvals = np.linalg.eigvalsh(penalty_matrix(blocks, n_coef))
+    return np.sum(np.log(eigvals[eigvals > 1e-8]))
+
+
+def test_log_pseudo_det_disjoint_blocks():
+    """The cheap formula Σ (rank log θ + log|S_j|₊) == the eigenvalues of the total."""
+    blocks = [
+        QuadraticPenalty(indices=[0, 1], S=np.eye(2), theta=3.0),
+        QuadraticPenalty(
+            indices=[3, 4, 5, 6], S=difference_penalty(n_atoms=4), theta=50.0
+        ),
+    ]
+    assert log_pseudo_det(blocks, 8) == pytest.approx(
+        _log_pdet_of_total(blocks, 8)
+    )
+
+
+def test_log_pseudo_det_overlapping_blocks():
+    blocks = [
+        QuadraticPenalty(
+            indices=[0, 1, 2], S=difference_penalty(n_atoms=3), theta=5.0
+        ),
+        QuadraticPenalty(indices=[0, 1, 2], S=np.eye(3), theta=0.1),
+    ]
+    assert log_pseudo_det(blocks, 3) == pytest.approx(
+        _log_pdet_of_total(blocks, 3)
+    )
+
+
+def test_log_pseudo_det_special_cases():
+    assert log_pseudo_det([], 3) == 0.0
+    flat = [QuadraticPenalty(indices=[0], S=[[1.0]], theta=0.0)]
+    assert log_pseudo_det(flat, 3) == -np.inf
